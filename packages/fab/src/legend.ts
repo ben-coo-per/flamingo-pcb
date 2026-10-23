@@ -16,6 +16,8 @@ import {
   componentTransformPoints,
   componentTransformRotation,
   componentLabelPlacement,
+  componentLabelHidden,
+  componentSilkHidden,
   RULESETS,
 } from '@flamingo/engine';
 import { strokeText } from './strokefont.js';
@@ -48,7 +50,7 @@ export function legendStrokes(
   for (const comp of b.components) {
     if (comp.side !== compSide) continue;
     const mirror = comp.side === 'bottom';
-    for (const item of comp.footprint.silk) {
+    for (const item of componentSilkHidden(comp) ? [] : comp.footprint.silk) {
       switch (item.kind) {
         case 'line': {
           const [s, e] = componentTransformPoints(comp, [item.start, item.end]);
@@ -76,6 +78,7 @@ export function legendStrokes(
     }
     // refdes label (upright, adjacent to the component body, pad-avoiding —
     // anchor shared with the SVG/canvas renderers and DRC)
+    if (componentLabelHidden(comp)) continue;
     const given = labels?.get(comp.refdes);
     const lp = given ?? { ...componentLabelPlacement(b, comp), text: comp.refdes };
     text(strokeText(lp.text, lp.at, lp.height, lp.rotation, mirror), 0.15);
