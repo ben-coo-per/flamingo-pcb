@@ -22,6 +22,9 @@
  * triangle-faced (but still topologically stitched solids). AP214 per-solid
  * presentation colors; imports into FreeCAD / Fusion / SolidWorks / Rhino
  * as one part with named solid bodies.
+ *
+ * The origin is the centre of the board's bounding box at mid-thickness
+ * unless `StepOptions.origin` is `corner` (raw board coordinates).
  */
 
 import type { Board, ComponentInst, Pad, Point } from "@flamingo/engine";
@@ -838,8 +841,12 @@ function fmt(n: number): string {
   return s;
 }
 
-/** Serialize solids as an AP214 advanced-brep STEP file with per-solid colors. */
-function writeStep(name: string, solids: Solid[]): string {
+/**
+ * Serialize solids as an AP214 advanced-brep STEP file with per-solid colors.
+ * `d` translates every emitted position (vertices, arc centres, surface
+ * origins) without copying the solids; directions and radii are unchanged.
+ */
+function writeStep(name: string, solids: Solid[], d: P3 = { x: 0, y: 0, z: 0 }): string {
   const lines: string[] = [];
   let n = 0;
   const id = (entity: string): number => {
@@ -908,7 +915,7 @@ function writeStep(name: string, solids: Solid[]): string {
     // (vertex pair, curve) — so caps and walls share the same edge entities.
     const verts = new Map<string, { v: number; pt: number; p: P3 }>();
     const vertex = (p: P3): { v: number; pt: number; p: P3 } => {
-      const key = `${fmt(p.x)},${fmt(p.y)},${fmt(p.z)}`;
+      const key = `${fmt(p.x + d.x)},${fmt(p.y + d.y)},${fmt(p.z + d.z)}`;
       let e = verts.get(key);
       if (e === undefined) {
         const pt = id(`CARTESIAN_POINT('',(${key}))`);
@@ -948,7 +955,7 @@ function writeStep(name: string, solids: Solid[]): string {
         if (arc) {
           const r = dist2(lo.p, arc.center);
           const c = id(
-            `CARTESIAN_POINT('',(${fmt(arc.center.x)},${fmt(arc.center.y)},${fmt(lo.p.z)}))`,
+            `CARTESIAN_POINT('',(${fmt(arc.center.x + d.x)},${fmt(arc.center.y + d.y)},${fmt(lo.p.z + d.z)}))`,
           );
           const ax = id(
             `AXIS2_PLACEMENT_3D('',#${c},#${dir(0, 0, arc.cw ? -1 : 1)},#${dir((lo.p.x - arc.center.x) / r, (lo.p.y - arc.center.y) / r, 0)})`,
@@ -999,7 +1006,7 @@ function writeStep(name: string, solids: Solid[]): string {
       let sameSense = true;
       if (s.kind === "plane") {
         const o = id(
-          `CARTESIAN_POINT('',(${fmt(s.origin.x)},${fmt(s.origin.y)},${fmt(s.origin.z)}))`,
+          `CARTESIAN_POINT('',(${fmt(s.origin.x + d.x)},${fmt(s.origin.y + d.y)},${fmt(s.origin.z + d.z)}))`,
         );
         const ax = id(
           `AXIS2_PLACEMENT_3D('',#${o},#${dir(s.normal.x, s.normal.y, s.normal.z)},#${dir(s.ref.x, s.ref.y, s.ref.z)})`,
@@ -1007,7 +1014,7 @@ function writeStep(name: string, solids: Solid[]): string {
         surf = id(`PLANE('',#${ax})`);
       } else {
         const o = id(
-          `CARTESIAN_POINT('',(${fmt(s.center.x)},${fmt(s.center.y)},${fmt(s.z)}))`,
+          `CARTESIAN_POINT('',(${fmt(s.center.x + d.x)},${fmt(s.center.y + d.y)},${fmt(s.z + d.z)}))`,
         );
         const ax = id(
           `AXIS2_PLACEMENT_3D('',#${o},#${dir(0, 0, 1)},#${dir(1, 0, 0)})`,
@@ -1061,9 +1068,38 @@ function writeStep(name: string, solids: Solid[]): string {
   ].join("\n");
 }
 
+export interface StepOptions {
+  /**
+   * Where the STEP origin sits. `center` (the default) puts (0,0,0) at the
+   * centre of the outline's bounding box, half-way through the board's
+   * thickness, so CAD work can be laid out around the middle of the part.
+   * `corner` keeps board coordinates as they are: the board's own origin,
+   * with z = 0 on the bottom face.
+   */
+  origin?: "center" | "corner";
+}
+
+/** Translation that moves the board's bbox centre and mid-plane to the origin. */
+function centerShift(board: Board): P3 | null {
+  let outer: Point[];
+  try {
+    outer = outlineToPolygon(board.outline);
+  } catch {
+    return null;
+  }
+  const bb = bboxOf(outer);
+  if (!(bb.maxX > bb.minX) || !(bb.maxY > bb.minY)) return null;
+  return { x: -(bb.minX + bb.maxX) / 2, y: -(bb.minY + bb.maxY) / 2, z: -BOARD_T / 2 };
+}
+
+function finish(board: Board, solids: Solid[], opts?: StepOptions): string {
+  const shift = (opts?.origin ?? "center") === "center" ? centerShift(board) : null;
+  return writeStep(board.name.replace(/'/g, ""), solids, shift ?? undefined);
+}
+
 /** Blocks flavour: drilled board prism + courtyard-box component bodies. */
-export function exportStep(board: Board): string {
-  return writeStep(board.name.replace(/'/g, ""), boardSolids(board));
+export function exportStep(board: Board, opts?: StepOptions): string {
+  return finish(board, boardSolids(board), opts);
 }
 
 /**
@@ -1074,6 +1110,7 @@ export function exportStep(board: Board): string {
 export function exportStepDetail(
   board: Board,
   models: Map<string, MeshGroup[]>,
+  opts?: StepOptions,
 ): string {
-  return writeStep(board.name.replace(/'/g, ""), detailSolids(board, models));
+  return finish(board, detailSolids(board, models), opts);
 }

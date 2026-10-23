@@ -27,7 +27,9 @@ running DRC, and exporting a
   button, and **Run DRC** with red canvas markers.
 - **3D view + STEP export** — interactive 3D board with real vendor component
   models, 3D silkscreen, and STEP export in two flavours: light courtyard
-  blocks or full detail (copper, silk, drilled barrels).
+  blocks or full detail (copper, silk, drilled barrels). The STEP origin is
+  the centre of the board at mid-thickness (`origin: "corner"` keeps board
+  coordinates).
 - **Autorouting** — Freerouting integration with per-net routing, automatic
   thin-escape retry for fat nets that can't exit fine-pitch pads, a widen pass
   that necks down only at obstructions, and automatic GND stitching vias for

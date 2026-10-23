@@ -1478,25 +1478,30 @@ export function createMcpServer(ctx: McpContext): McpServer {
     'export_step',
     {
       description:
-        'Export the board as a STEP file for mechanical CAD: the board outline extruded 1.6mm with every drill/slot cut through, plus one named body per component (courtyard box at a per-package height). Faceted B-rep, millimetres.',
+        'Export the board as a STEP file for mechanical CAD: the board outline extruded 1.6mm with every drill/slot cut through, plus one named body per component (courtyard box at a per-package height). True B-rep, millimetres. The origin is the centre of the board at mid-thickness unless origin is "corner".',
       inputSchema: {
         outDir: z
           .string()
           .optional()
           .describe('Directory to write into (defaults to "<board dir>/fab"). Absolute, or relative to the project directory.'),
+        origin: z
+          .enum(['center', 'corner'])
+          .optional()
+          .describe('Where (0,0,0) sits: "center" (default) is the middle of the board outline at half the board thickness; "corner" keeps board coordinates with z=0 on the bottom face.'),
       },
     },
-    async ({ outDir }) => {
+    async ({ outDir, origin }) => {
       const targetDir = resolveFabOutDir(ctx, outDir);
       const fileName = `${ctx.doc.board.name.replace(/[^\w.-]+/g, '_') || 'board'}.step`;
       const path = join(targetDir, fileName);
+      const where = origin === 'corner' ? 'board coordinates, z=0 on the bottom face' : 'board centre, mid-thickness';
       try {
         await mkdir(targetDir, { recursive: true });
-        await writeFile(path, exportStep(ctx.doc.board), 'utf8');
+        await writeFile(path, exportStep(ctx.doc.board, { origin: origin ?? 'center' }), 'utf8');
       } catch (err) {
         return errorResult(`export_step failed: ${err instanceof Error ? err.message : String(err)}`);
       }
-      return textResult(`Wrote ${path}`);
+      return textResult(`Wrote ${path} (origin: ${where})`);
     },
   );
 

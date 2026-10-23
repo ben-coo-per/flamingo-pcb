@@ -440,11 +440,13 @@ async function handleApi(
 
   if (method === 'GET' && pathname === '/api/export.step') {
     // ?mode=detail adds copper/silk/real component meshes; default is blocks.
+    // ?origin=corner keeps board coordinates; default centres the board.
     const detail = url.searchParams.get('mode') === 'detail';
+    const origin = url.searchParams.get('origin') === 'corner' ? 'corner' : 'center';
     try {
       const step = detail
-        ? exportStepDetail(doc.board, await collectDetailModels(doc.board))
-        : exportStep(doc.board);
+        ? exportStepDetail(doc.board, await collectDetailModels(doc.board), { origin })
+        : exportStep(doc.board, { origin });
       const fileName = `${doc.board.name.replace(/[^\w.-]+/g, '_') || 'board'}${detail ? '.detail' : ''}.step`;
       res.writeHead(200, {
         'content-type': 'application/step',

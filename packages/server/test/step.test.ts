@@ -47,6 +47,42 @@ describe("exportStep", () => {
     expect([...step.matchAll(/EDGE_CURVE/g)].length).toBe(18);
   });
 
+  it("puts the origin at the board's centre and mid-plane by default", () => {
+    const step = exportStep(rectBoard());
+    const pts = [...step.matchAll(/CARTESIAN_POINT\('',\(([-\d.]+),([-\d.]+),([-\d.]+)\)\)/g)].map((m) => [
+      Number(m[1]),
+      Number(m[2]),
+      Number(m[3]),
+    ]);
+    expect(pts.length).toBeGreaterThan(8);
+    const xs = pts.map((p) => p[0]);
+    const ys = pts.map((p) => p[1]);
+    const zs = pts.map((p) => p[2]);
+    // The 30×20×1.6 board spans -15..15, -10..10 and -0.8..0.8 (plus the
+    // writer's own (0,0,0) world origin, which sits inside those ranges).
+    expect(Math.min(...xs)).toBe(-15);
+    expect(Math.max(...xs)).toBe(15);
+    expect(Math.min(...ys)).toBe(-10);
+    expect(Math.max(...ys)).toBe(10);
+    expect(Math.min(...zs)).toBe(-0.8);
+    expect(Math.max(...zs)).toBe(0.8);
+    // The mounting hole at (5,5) lands at (-10,-5): its cylinder axis point.
+    expect(step).toContain("CARTESIAN_POINT('',(-10.,-5.,");
+  });
+
+  it("keeps raw board coordinates with origin: corner", () => {
+    const step = exportStep(rectBoard(), { origin: "corner" });
+    const pts = [...step.matchAll(/CARTESIAN_POINT\('',\(([-\d.]+),([-\d.]+),([-\d.]+)\)\)/g)].map((m) => [
+      Number(m[1]),
+      Number(m[2]),
+      Number(m[3]),
+    ]);
+    expect(Math.min(...pts.map((p) => p[0]))).toBe(0);
+    expect(Math.max(...pts.map((p) => p[0]))).toBe(30);
+    expect(Math.max(...pts.map((p) => p[2]))).toBe(1.6);
+    expect(step).toContain("CARTESIAN_POINT('',(5.,5.,");
+  });
+
   it("handles a board without an outline by emitting no solids", () => {
     const step = exportStep(newBoard("empty", 2));
     expect(step).toContain("SHAPE_REPRESENTATION");
