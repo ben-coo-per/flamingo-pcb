@@ -14,6 +14,7 @@ import { attachViewControls, centerOn, fitToBoard, flipView, screenToWorld } fro
 import { createRenderer } from './renderer.js';
 import { downloadBlob, initPanels } from './panels.js';
 import { createChecksDrawer } from './checks/drawer.js';
+import { createExportModal } from './export-modal.js';
 import { connectWs, type RouteStatus } from './ws.js';
 import { showToast } from './toast.js';
 import { hitTest } from './hit-test.js';
@@ -198,11 +199,6 @@ const panels = initPanels(
     ripAllBtn: document.getElementById('ripall-btn') as HTMLButtonElement,
     exportFabBtn: document.getElementById('exportfab-btn') as HTMLButtonElement,
     exportFabStatus: document.getElementById('exportfab-status')!,
-    exportStepBtn: document.getElementById('v3d-step-btn') as HTMLButtonElement,
-    exportStepDetailBtn: document.getElementById('v3d-step-detail-btn') as HTMLButtonElement,
-    exportStepBar: document.getElementById('v3d-step-bar')!,
-    exportStepFill: document.getElementById('v3d-step-fill')!,
-    exportStepError: document.getElementById('v3d-step-err')!,
     bomList: document.getElementById('bom-list')!,
     propsPanel: document.getElementById('props-panel')!,
     projectName: document.getElementById('project-name')!,
@@ -248,6 +244,10 @@ const checksDrawer = createChecksDrawer({
   },
 });
 document.getElementById('checks-open-btn')?.addEventListener('click', () => checksDrawer.open('findings'));
+
+// Export modal (export-modal.ts): the 3D HUD's Export… button, or E in the 3D view.
+const exportModal = createExportModal({ getBoard: () => store.get().board, download: downloadBlob });
+document.getElementById('v3d-export-btn')?.addEventListener('click', () => exportModal.open());
 
 const renderer = createRenderer(canvas, () => store.get(), (ctx2d, view, state) => {
   toolManager.active().drawOverlay?.(ctx2d, view, state);
@@ -461,6 +461,11 @@ window.addEventListener('keydown', (ev) => {
 
   if (ev.code === 'KeyC') {
     checksDrawer.toggle();
+    return;
+  }
+
+  if (ev.code === 'KeyE' && currentView === '3d') {
+    exportModal.open();
     return;
   }
 

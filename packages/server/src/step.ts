@@ -37,6 +37,27 @@ import {
 import { strokeText } from '@flamingo/fab';
 import { arcPoints, BOARD_T, componentBox } from './viewer3d.js';
 import type { MeshGroup } from './objmesh.js';
+import type { ExportInclude, ExportSide } from './export-opts.js';
+import { INCLUDE_ALL } from './export-opts.js';
+
+/**
+ * Which elements to emit. Omitted fields default to everything, both sides —
+ * the output before options existed. A hole class that is off is not cut
+ * through the board (and gets no plated barrel in the detail flavour);
+ * `side` limits the component bodies to parts on that side.
+ */
+export interface StepOptions {
+  include?: Partial<ExportInclude>;
+  side?: ExportSide;
+}
+
+function resolveOptions(opts: StepOptions): { inc: ExportInclude; side: ExportSide } {
+  return { inc: { ...INCLUDE_ALL, ...opts.include }, side: opts.side ?? 'both' };
+}
+
+function onSide(c: ComponentInst, side: ExportSide): boolean {
+  return side === 'both' || (c.side === 'bottom') === (side === 'bottom');
+}
 
 interface P3 {
   x: number;
@@ -135,14 +156,19 @@ function prismFaces(outerIn: Point[], holesIn: Point[][], z0: number, z1: number
   return faces;
 }
 
-/** All drill cutout rings: mounting holes/slots, TH pad drills (incl. pad slots), vias. */
-export function drillRings(board: Board): Point[][] {
+/**
+ * Drill cutout rings: mounting holes/slots (`mnt`), TH pad drills incl. pad
+ * slots (`pth`), vias (`vias`). Each class is cut only when it is included.
+ */
+export function drillRings(board: Board, inc: ExportInclude = INCLUDE_ALL): Point[][] {
   const rings: Point[][] = [];
-  for (const h of allHoles(board)) {
-    const { start, end } = holeSlotCenterline(h);
-    rings.push(capsulePolygon(start, end, h.drill / 2));
+  if (inc.mnt) {
+    for (const h of allHoles(board)) {
+      const { start, end } = holeSlotCenterline(h);
+      rings.push(capsulePolygon(start, end, h.drill / 2));
+    }
   }
-  for (const c of board.components) {
+  for (const c of inc.pth ? board.components : []) {
     for (const pad of c.footprint.pads) {
       if (!pad.drill) continue;
       const { at, rotation } = padWorld(c, pad);
@@ -159,20 +185,20 @@ export function drillRings(board: Board): Point[][] {
       }
     }
   }
-  for (const v of board.vias) {
+  for (const v of inc.vias ? board.vias : []) {
     rings.push(capsulePolygon(v.at, v.at, v.drill / 2));
   }
   return rings;
 }
 
-function boardPrism(board: Board): Solid | null {
+function boardPrism(board: Board, inc: ExportInclude): Solid | null {
   let outer: Point[];
   try {
     outer = outlineToPolygon(board.outline);
   } catch {
     return null; // no/malformed outline: nothing meaningful to export
   }
-  return { name: board.name, faces: prismFaces(outer, drillRings(board), 0, BOARD_T), color: COL_MASK };
+  return { name: board.name, faces: prismFaces(outer, drillRings(board, inc), 0, BOARD_T), color: COL_MASK };
 }
 
 function componentBlock(c: ComponentInst): Solid | null {
@@ -190,12 +216,25 @@ function componentBlock(c: ComponentInst): Solid | null {
   return { name: c.refdes, faces: prismFaces(ring, [], z0, z1), color: BOX_COLORS[kind] ?? COL_BODY };
 }
 
-function boardSolids(board: Board): Solid[] {
+/** True when the board has an outline the exports can use. */
+function hasOutline(board: Board): boolean {
+  try {
+    return outlineToPolygon(board.outline).length >= 3;
+  } catch {
+    return false;
+  }
+}
+
+function boardSolids(board: Board, opts: StepOptions): Solid[] {
+  const { inc, side } = resolveOptions(opts);
   const solids: Solid[] = [];
-  const prism = boardPrism(board);
-  if (!prism) return solids;
-  solids.push(prism);
-  for (const c of board.components) {
+  if (!hasOutline(board)) return solids;
+  if (inc.board) {
+    const prism = boardPrism(board, inc);
+    if (prism) solids.push(prism);
+  }
+  for (const c of inc.comps ? board.components : []) {
+    if (!onSide(c, side)) continue;
     const block = componentBlock(c);
     if (block) solids.push(block);
   }
@@ -229,19 +268,22 @@ function thinRing(ring: Point[], maxPts: number): Point[] {
  * refdes → world-placed per-material mesh groups (see objmesh.ts); parts
  * without an entry fall back to their courtyard block.
  */
-function detailSolids(board: Board, models: Map<string, MeshGroup[]>): Solid[] {
+function detailSolids(board: Board, models: Map<string, MeshGroup[]>, opts: StepOptions): Solid[] {
+  const { inc, side } = resolveOptions(opts);
   const solids: Solid[] = [];
-  const prism = boardPrism(board);
-  if (!prism) return solids;
-  solids.push(prism);
+  if (!hasOutline(board)) return solids;
+  if (inc.board) {
+    const prism = boardPrism(board, inc);
+    if (prism) solids.push(prism);
+  }
 
   const pushPrism = (name: string, ring: Point[], holes: Point[][], z0: number, z1: number, color: RGB): void => {
     const faces = prismFaces(ring, holes, z0, z1);
     if (faces.length) solids.push({ name, faces, color });
   };
 
-  // ---- copper: tracks, zone fills, pads, plated barrels ----
-  for (const t of board.tracks) {
+  // ---- copper: tracks, zone fills, pads (with the board), plated barrels (per hole class) ----
+  for (const t of inc.board ? board.tracks : []) {
     if (t.layer !== 'F.Cu' && t.layer !== 'B.Cu') continue;
     const top = t.layer === 'F.Cu';
     const z0 = top ? BOARD_T : -CU_T;
@@ -253,12 +295,12 @@ function detailSolids(board: Board, models: Map<string, MeshGroup[]>): Solid[] {
 
   // Zone fills, with mounting holes punched where an island fully contains
   // them (same containment rule as the 3D viewer).
-  const holeCuts = allHoles(board).map((h) => {
+  const holeCuts = (inc.mnt ? allHoles(board) : []).map((h) => {
     const { start, end } = holeSlotCenterline(h);
     return { ring: capsulePolygon(start, end, h.drill / 2), at: h.at };
   });
-  const filled = fillAllZones(board);
-  for (const z of filled.zones) {
+  const filled = inc.board ? fillAllZones(board) : board;
+  for (const z of inc.board ? filled.zones : []) {
     if (z.layer !== 'F.Cu' && z.layer !== 'B.Cu') continue;
     const top = z.layer === 'F.Cu';
     const islands = z.fill && z.fill.length > 0 ? z.fill : [z.polygon];
@@ -274,7 +316,7 @@ function detailSolids(board: Board, models: Map<string, MeshGroup[]>): Solid[] {
   const barrels: { at: Point; r: number; drill: number }[] = [];
   for (const c of board.components) {
     for (const pad of c.footprint.pads) {
-      const ring = thinRing(padOutline(c, pad), 20);
+      const ring = inc.board ? thinRing(padOutline(c, pad), 20) : [];
       if (ring.length >= 3) {
         if (pad.layer === 'through') {
           pushPrism(`${c.refdes}.${pad.number}`, ring, [], BOARD_T, BOARD_T + CU_T + 0.01, COL_GOLD);
@@ -284,19 +326,19 @@ function detailSolids(board: Board, models: Map<string, MeshGroup[]>): Solid[] {
           pushPrism(`${c.refdes}.${pad.number}`, ring, [], onTop ? BOARD_T : -CU_T - 0.01, onTop ? BOARD_T + CU_T + 0.01 : 0, COL_GOLD);
         }
       }
-      if (pad.drill && (pad.drill.slotLength ?? 0) <= pad.drill.diameter) {
+      if (inc.pth && pad.drill && (pad.drill.slotLength ?? 0) <= pad.drill.diameter) {
         const [at] = componentTransformPoints(c, [pad.at]);
         barrels.push({ at, r: pad.drill.diameter / 2 + 0.15, drill: pad.drill.diameter / 2 });
       }
     }
   }
-  for (const h of allHoles(board)) {
+  for (const h of inc.mnt ? allHoles(board) : []) {
     const { start, end } = holeSlotCenterline(h);
     if (h.plated && start.x === end.x && start.y === end.y) {
       barrels.push({ at: h.at, r: h.drill / 2 + 0.2, drill: h.drill / 2 });
     }
   }
-  for (const v of board.vias) {
+  for (const v of inc.vias ? board.vias : []) {
     barrels.push({ at: v.at, r: v.diameter / 2, drill: v.drill / 2 });
   }
   for (const b of barrels) {
@@ -313,7 +355,7 @@ function detailSolids(board: Board, models: Map<string, MeshGroup[]>): Solid[] {
       for (let i = 0; i < poly.length - 1; i++) silkStroke(poly[i], poly[i + 1], width, top);
     }
   };
-  for (const c of board.components) {
+  for (const c of inc.board ? board.components : []) {
     const top = c.side !== 'bottom';
     const mirror = c.side === 'bottom';
     for (const item of c.footprint.silk) {
@@ -338,16 +380,17 @@ function detailSolids(board: Board, models: Map<string, MeshGroup[]>): Solid[] {
     const lp = componentLabelPlacement(board, c);
     silkPolys(strokeText(c.refdes, lp.at, lp.height, lp.rotation, mirror), 0.15, top);
   }
-  for (const line of board.silkLines) {
+  for (const line of inc.board ? board.silkLines : []) {
     silkStroke(line.start, line.end, line.width, line.layer !== 'B.Silk');
   }
-  for (const s of board.silk) {
+  for (const s of inc.board ? board.silk : []) {
     const top = s.layer !== 'B.Silk';
     silkPolys(strokeText(s.text, s.at, s.height, s.rotation, !top), Math.max(0.12, s.height * 0.12), top);
   }
 
   // ---- components: real meshes (per-material solids), else courtyard block ----
-  for (const c of board.components) {
+  for (const c of inc.comps ? board.components : []) {
+    if (!onSide(c, side)) continue;
     const groups = models.get(c.refdes);
     if (groups && groups.length > 0) {
       for (const g of groups) {
@@ -524,8 +567,8 @@ function writeStep(name: string, solids: Solid[]): string {
 }
 
 /** Blocks flavour: drilled board prism + courtyard-box component bodies. */
-export function exportStep(board: Board): string {
-  return writeStep(board.name.replace(/'/g, ''), boardSolids(board));
+export function exportStep(board: Board, opts: StepOptions = {}): string {
+  return writeStep(board.name.replace(/'/g, ''), boardSolids(board, opts));
 }
 
 /**
@@ -533,6 +576,11 @@ export function exportStep(board: Board): string {
  * meshes. `models` maps refdes → world-placed mesh groups (objmesh.ts);
  * pass an empty map to fall back to blocks for every part.
  */
-export function exportStepDetail(board: Board, models: Map<string, MeshGroup[]>): string {
-  return writeStep(board.name.replace(/'/g, ''), detailSolids(board, models));
+export function exportStepDetail(board: Board, models: Map<string, MeshGroup[]>, opts: StepOptions = {}): string {
+  return writeStep(board.name.replace(/'/g, ''), detailSolids(board, models, opts));
+}
+
+/** True when a written STEP file holds at least one solid. */
+export function stepHasSolids(step: string): boolean {
+  return step.includes('FACETED_BREP(');
 }
