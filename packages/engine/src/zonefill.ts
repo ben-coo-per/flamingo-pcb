@@ -405,10 +405,36 @@ function openBy(m: MultiPolygon, r: number, sameNet: Point[][]): MultiPolygon {
 }
 
 /**
+ * Drop dead copper: pour pieces that touch no same-net pad, via or track.
+ * Routing cuts a pour into pieces, and a piece nothing of its net lands on is
+ * connected to nothing -- it would be fabricated as floating copper. A pour
+ * with no same-net copper on its layer at all is left whole: nothing says
+ * which piece is the real one.
+ *
+ * Judged on this layer only, so a piece held just by a via counts as
+ * connected whatever that via reaches on the other layers.
+ */
+function dropUnconnected(m: MultiPolygon, sameNet: Point[][]): MultiPolygon {
+  if (sameNet.length === 0) return m;
+  const anchors = sameNet.map(clipperPath);
+  return m.filter((poly) => {
+    const c = new ClipperLib.Clipper();
+    c.AddPaths(poly.map((ring) => clipperPath(fromRing(ring))), ClipperLib.PolyType.ptSubject, true);
+    c.AddPaths(anchors, ClipperLib.PolyType.ptClip, true);
+    const hit: ClipperLib.Paths = [];
+    c.Execute(ClipperLib.ClipType.ctIntersection, hit, ClipperLib.PolyFillType.pftEvenOdd, ClipperLib.PolyFillType.pftNonZero);
+    return hit.length > 0;
+  });
+}
+
+/**
  * Compute the filled copper rings of `zone` against board `b`. See the file
  * header for the winding-encoding of the returned rings.
+ *
+ * `keepUnconnected` keeps the pieces `dropUnconnected` would remove. Only
+ * zone stitching wants them: it has to see an orphaned piece to put a via in it.
  */
-export function fillZone(b: Board, zone: Zone): Point[][] {
+export function fillZone(b: Board, zone: Zone, opts: { keepUnconnected?: boolean } = {}): Point[][] {
   // robustClip snaps vertices to a 0.01mm grid (up to ~7µm of movement), so
   // carve with that much extra clearance or the fill can land under the rule.
   const clr = zone.clearance + SNAP_MARGIN;
@@ -527,7 +553,8 @@ export function fillZone(b: Board, zone: Zone): Point[][] {
       if (nearZone(outline)) sameNet.push(outline);
     }
   }
-  const filled = openBy(carved, zone.minWidth / 2, sameNet);
+  const opened = openBy(carved, zone.minWidth / 2, sameNet);
+  const filled = opts.keepUnconnected ? opened : dropUnconnected(opened, sameNet);
 
   // Emit rings, dropping islands whose net copper area < minWidth^2.
   const minArea = zone.minWidth * zone.minWidth;

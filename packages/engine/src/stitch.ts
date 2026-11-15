@@ -13,7 +13,7 @@
 
 import type { Board, ComponentInst, Pad, PathSeg, Point, Via } from './types.js';
 import { componentTransformPoints } from './geometry.js';
-import { fillAllZones } from './zonefill.js';
+import { fillZone } from './zonefill.js';
 import { pointInPolygon, polyGroupDistance, polyPolyDistance } from './geometry.js';
 import { buildCopperItems, circlePolygon } from './drc/drc.js';
 import { RULESETS } from './drc/rules.js';
@@ -179,7 +179,8 @@ export function planZoneStitching(board: Board, opts: StitchOptions = {}): Stitc
   const pitch = opts.gridPitch ?? 0.6;
   const extraMargin = opts.extraMargin ?? 0.1;
 
-  const filled = fillAllZones(board);
+  // The orphaned pieces are what gets stitched, so fill without dropping them.
+  const filled = { ...board, zones: board.zones.map((z) => ({ ...z, fill: fillZone(board, z, { keepUnconnected: true }) })) };
   const zones = filled.zones.filter((z) => (z.layer === 'F.Cu' || z.layer === 'B.Cu') && z.net);
 
   const nodes: Node[] = [];

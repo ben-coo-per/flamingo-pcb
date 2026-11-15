@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { newBoard, fillAllZones, pointInPolygon } from '../src/index.js';
-import type { Board, ComponentInst } from '../src/types.js';
+import { newBoard, fillAllZones, fillZone, pointInPolygon } from '../src/index.js';
+import type { Board, ComponentInst, Point } from '../src/types.js';
 import { planZoneStitching } from '../src/stitch.js';
 
 /**
@@ -88,11 +88,32 @@ describe('planZoneStitching', () => {
   it('the planned via lands inside both layers filled copper', () => {
     const board = makeBoard();
     const plan = planZoneStitching(board);
-    const filled = fillAllZones(board);
+    // With the via in place: before it, the orphaned half is not filled at all.
+    const filled = fillAllZones({ ...board, vias: [...board.vias, ...plan.vias] });
     for (const z of filled.zones) {
       const anyRing = (z.fill ?? []).some((ring) => pointInPolygon(plan.vias[0].at, ring));
       expect(anyRing).toBe(true);
     }
+  });
+
+  it('an orphaned piece is not filled until a via reaches it', () => {
+    const board = makeBoard();
+    const top = board.zones.find((z) => z.layer === 'F.Cu')!;
+    const orphanSide = { x: 30, y: 10 }; // right of the wall, where no GND copper lands
+    const covers = (fill: Point[][]): boolean => fill.some((ring) => pointInPolygon(orphanSide, ring));
+    expect(covers(fillZone(board, top))).toBe(false);
+    expect(covers(fillZone(board, top, { keepUnconnected: true }))).toBe(true);
+    const stitched = { ...board, vias: [...board.vias, ...planZoneStitching(board).vias] };
+    expect(covers(fillZone(stitched, top))).toBe(true);
+  });
+
+  it('a pour with no copper of its net on its layer is left whole', () => {
+    const board = makeBoard();
+    board.components = [];
+    board.nets = [];
+    const top = board.zones.find((z) => z.layer === 'F.Cu')!;
+    const pieces = fillZone(board, top).filter((ring) => pointInPolygon({ x: 30, y: 10 }, ring) || pointInPolygon({ x: 10, y: 10 }, ring));
+    expect(pieces).toHaveLength(2);
   });
 
   it('leaves already-connected pours alone', () => {
