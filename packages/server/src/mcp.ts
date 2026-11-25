@@ -104,7 +104,7 @@ function applyAndReport(
 function formatComponent(c: ComponentInst): string {
   const pkg = c.fields.package ?? c.footprint.name ?? '?';
   const value = c.fields.value ? ` ${c.fields.value}` : '';
-  return `${c.refdes} (${c.lcsc}, ${pkg}${value}) at (${fmt(c.at.x)}, ${fmt(c.at.y)}) rot ${fmt(c.rotation)} ${c.side}`;
+  return `${c.refdes} (${c.lcsc}, ${pkg}${value}) at (${fmt(c.at.x)}, ${fmt(c.at.y)}) rot ${fmt(c.rotation)} ${c.side}${c.fields.dnp ? " DNP" : ""}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -629,9 +629,13 @@ export function createMcpServer(ctx: McpContext): McpServer {
           .string()
           .optional()
           .describe('Plain-English note on what this part is for on this board, e.g. "Decouples the 3V3 rail at U2" or "I2C pull-up on SDA". Shown in the UI selection panel; never exported to the BOM — per-instance context goes here, not in value.'),
+        dnp: z
+          .boolean()
+          .optional()
+          .describe('Do not populate: keep only the footprint pads (e.g. tweezer-short pads or spare test points). DNP parts are left out of the BOM, CPL, paste stencil and stock check.'),
       },
     },
-    async ({ lcsc, refdes, x, y, rotation, side, value, role }) => {
+    async ({ lcsc, refdes, x, y, rotation, side, value, role, dnp }) => {
       let footprint: Footprint;
       let info: PartInfo;
       try {
@@ -660,6 +664,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
           mfr: info.mfr,
           package: info.package,
           basic: info.basic,
+          ...(dnp ? { dnp: true } : {}),
         },
       };
       return applyAndReport(ctx, op, (result) => {

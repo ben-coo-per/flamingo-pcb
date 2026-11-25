@@ -346,6 +346,7 @@ function buildPaste(b: Board, side: 'F' | 'B'): string {
   const g = new GerberBuilder();
   const cu = copperLayersOf(b);
   for (const comp of b.components) {
+    if (comp.fields.dnp) continue; // do-not-populate: pads stay bare and flat
     for (const pad of comp.footprint.pads) {
       // Through pads get paste only on their component's side (paste-in-hole).
       if (pad.layer === 'through' && (!pad.paste || (comp.side === 'top') !== (side === 'F'))) continue;

@@ -111,6 +111,13 @@ export interface ComponentInst {
     mfr?: string;
     package?: string;
     basic?: boolean;
+    /**
+     * Do not populate: the footprint's pads stay on the board (copper + mask
+     * openings) but the part is never assembled -- it is left out of the BOM,
+     * the CPL, the paste stencil and the stock check, and the 3D view shows
+     * bare pads. For tweezer-short pads, unused test points and optional parts.
+     */
+    dnp?: boolean;
   };
   /**
    * Optional refdes silk label override. Absent = the board-aware automatic

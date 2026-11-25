@@ -21,6 +21,7 @@ function commentOf(c: ComponentInst): string {
 export function check(b: Board, _rules: RuleSet): DrcViolation[] {
   const byLcsc = new Map<string, ComponentInst[]>();
   for (const c of b.components) {
+    if (c.fields.dnp) continue; // not in the BOM
     if (!LCSC_ID.test(c.lcsc)) continue;
     const group = byLcsc.get(c.lcsc);
     if (group) group.push(c);

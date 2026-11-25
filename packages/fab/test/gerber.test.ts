@@ -667,3 +667,16 @@ describe('generateGerbers - zone island ordering', () => {
     assertGerberParses(gtl);
   });
 });
+describe('DNP components', () => {
+  it('keep their copper but are left out of the BOM, CPL and paste', async () => {
+    const { generateBOM } = await import('../src/bom.js');
+    const { generateCPL } = await import('../src/cpl.js');
+    const b = oneTrackOnePad();
+    b.components[0]!.fields.dnp = true;
+    const files = generateGerbers(b).files;
+    expect(generateBOM(b)).not.toContain(b.components[0]!.refdes);
+    expect(generateCPL(b)).not.toContain(b.components[0]!.refdes + ',');
+    expect(files.get('t1.GTP') ?? '').not.toContain('D03*');
+    expect(files.get('t1.GTL')!).toContain('D03*');
+  });
+});

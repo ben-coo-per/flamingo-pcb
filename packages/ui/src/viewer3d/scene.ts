@@ -93,7 +93,7 @@ const BOX_MATS: Record<string, THREE.Material> = {
  * no physical body — its gold pad is the whole part, so no box is drawn.
  */
 function isBarePad(c: ComponentInst): boolean {
-  return c.footprint.pads.length <= 1 && c.footprint.silk.length === 0;
+  return c.fields.dnp === true || (c.footprint.pads.length <= 1 && c.footprint.silk.length === 0);
 }
 
 /** Fallback body: extruded courtyard bounding box with the height heuristic. */

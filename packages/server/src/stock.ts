@@ -47,7 +47,7 @@ export async function checkStock(
   // Group placed components by LCSC id (skip TPs and anything without one).
   const byLcsc = new Map<string, { refdes: string[]; at: { x: number; y: number } }>();
   for (const c of board.components) {
-    if (!LCSC_ID.test(c.lcsc)) continue;
+    if (!LCSC_ID.test(c.lcsc) || c.fields.dnp) continue;
     const entry = byLcsc.get(c.lcsc);
     if (entry) entry.refdes.push(c.refdes);
     else byLcsc.set(c.lcsc, { refdes: [c.refdes], at: { x: c.at.x, y: c.at.y } });

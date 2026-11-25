@@ -78,6 +78,7 @@ export function generateBOM(b: Board): string {
   const groups = new Map<string, BomGroup>();
 
   for (const c of b.components) {
+    if (c.fields.dnp) continue; // do-not-populate: pads only, never assembled
     const comment = commentOf(c);
     const key = c.lcsc + GROUP_SEP + comment;
     let g = groups.get(key);
