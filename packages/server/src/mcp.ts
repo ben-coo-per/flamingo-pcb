@@ -19,6 +19,7 @@ import type {
   OpResult,
   PathSeg,
   Point,
+  SchematicSymbol,
   SilkText,
   SilkLine,
   Track,
@@ -50,6 +51,7 @@ import { checkStock, stockCheckEnabled } from './stock.js';
 import { exportStep } from './step.js';
 import { registerPanelTools } from './panel/mcp.js';
 import type { PanelSession } from './panel/session.js';
+import { boardSchematic, schematicFileBase, schematicPng, schematicSummary } from './schematic.js';
 import { importEpro } from './import/epro.js';
 
 /**
@@ -62,6 +64,16 @@ export interface PartsApi {
   searchParts(query: string, opts?: SearchOpts): Promise<PartInfo[]>;
   /** JLCPCB assembly-library stock for one LCSC id (see @flamingo/parts fetchJlcStock). */
   fetchStock(lcsc: string): Promise<JlcStock>;
+  /**
+   * Schematic symbol of a part, null when it has none (see @flamingo/parts
+   * fetchSymbol). Optional: without it export_schematic draws generic boxes.
+   */
+  fetchSymbol?(lcsc: string): Promise<SchematicSymbol | null>;
+}
+
+/** Symbol loader for the schematic export, from the injected parts API. */
+export function symbolLoader(ctx: McpContext): (lcsc: string) => Promise<SchematicSymbol | null> {
+  return async (lcsc) => (await ctx.partsApi.fetchSymbol?.(lcsc)) ?? null;
 }
 
 export interface McpContext {
@@ -812,6 +824,42 @@ export function createMcpServer(context: McpContext): McpServer {
   );
 
   server.registerTool(
+    'set_cpl_rotation',
+    {
+      description:
+        "Add a rotation offset (degrees CCW) to one part's row in the CPL placement file, for parts whose JLCPCB library image is turned relative to the footprint (pin 1 lands on the wrong corner in JLC's placement preview). Changes the CPL only: the part, its pads and its copper do not move. offset 0 clears it.",
+      inputSchema: {
+        refdes: z.string().describe('Reference designator of the component'),
+        offset: z.number().describe('Degrees CCW added to the CPL rotation after the side rule, e.g. 90, 180, 270; 0 clears'),
+      },
+    },
+    ({ refdes, offset }) => {
+      const op: Op = { op: 'setCplRotationOffset', refdes, offset };
+      return applyAndReport(ctx, op, () => {
+        const v = ctx.doc.board.components.find((c) => c.refdes === refdes)?.cplRotationOffset;
+        return `${refdes} CPL rotation offset: ${v === undefined ? 'none' : `${v} deg`}`;
+      });
+    },
+  );
+
+  server.registerTool(
+    'set_pad_paste',
+    {
+      description:
+        'Override stencil paste on one pad of a placed part. paste: false on an SMD pad leaves it bare (test / pogo pads that must stay flat); paste: true on a through-hole pad adds paste-in-hole (legs reflowed on the SMT line). Omit paste to restore the default (SMD pads get paste, through pads do not). The solder-mask opening is unaffected.',
+      inputSchema: {
+        refdes: z.string().describe('Reference designator of the component'),
+        pad: z.string().describe('Pad number as listed by parts_get, e.g. "1" or "A6"; every pad with that number is changed'),
+        paste: z.boolean().optional().describe('true = paste, false = no paste, omitted = default for the pad type'),
+      },
+    },
+    ({ refdes, pad, paste }) => {
+      const op: Op = { op: 'setPadPaste', refdes, pad, paste };
+      return applyAndReport(ctx, op, () => `${refdes}.${pad} paste: ${paste === undefined ? 'default' : paste ? 'on' : 'off'}`);
+    },
+  );
+
+  server.registerTool(
     'connect_pins',
     {
       description: 'Connect one or more pins to a net (creating the net if it does not already exist).',
@@ -1370,6 +1418,43 @@ export function createMcpServer(context: McpContext): McpServer {
         return errorResult(`export_step failed: ${err instanceof Error ? err.message : String(err)}`);
       }
       return textResult(`Wrote ${path}`);
+    },
+  );
+
+  server.registerTool(
+    'export_schematic',
+    {
+      description:
+        'Draw a schematic of the board for documentation and write it as "<board>-schematic.svg" (vector, true scale) plus a PNG. The schematic is generated from the board netlist, there is nothing to draw by hand: parts with three or more pins are blocks with their library symbol and a net label, ground symbol or supply bar on every pin; two-pin parts (R, C, L, D...) are drawn as wired circuits under the block they belong to; nets with the same name are connected. Net names and each part\'s value and role are printed, so name nets and fill in roles before exporting. The reply says which parts had no library symbol and were drawn as a generic box.',
+      inputSchema: {
+        outDir: z
+          .string()
+          .optional()
+          .describe('Directory to write into (defaults to "<board dir>/fab"). Absolute, or relative to the project directory.'),
+        png: z.boolean().optional().describe('Also write the PNG (default true)'),
+      },
+    },
+    async ({ outDir, png }) => {
+      const board = ctx.doc.board;
+      if (board.components.length === 0) return errorResult('export_schematic: the board has no components');
+      const targetDir = resolveFabOutDir(ctx, outDir);
+      const base = join(targetDir, schematicFileBase(board.name));
+      const written: string[] = [];
+      let summary: string[];
+      try {
+        const result = await boardSchematic(board, symbolLoader(ctx));
+        await mkdir(targetDir, { recursive: true });
+        await writeFile(`${base}.svg`, result.svg, 'utf8');
+        written.push(`${base}.svg`);
+        if (png !== false) {
+          await writeFile(`${base}.png`, schematicPng(result));
+          written.push(`${base}.png`);
+        }
+        summary = schematicSummary(board, result.schematic);
+      } catch (err) {
+        return errorResult(`export_schematic failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return textResult([`Wrote ${written.join(' and ')}`, ...summary].join('\n'));
     },
   );
 

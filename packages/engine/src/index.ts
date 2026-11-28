@@ -112,3 +112,16 @@ export { isAssembled } from './assembly.js';
 export type { DrcViolation, CopperItem } from './drc/types.js';
 export type { DrcProgress } from './drc/drc.js';
 export { runDRC, buildCopperItems, groupFillRings } from './drc/drc.js';
+
+// Re-export schematic generation (a drawing made from the board's netlist)
+export type {
+  SymbolShape,
+  SchematicSymbolPin,
+  SymbolPinText,
+  SchematicSymbol,
+  SchematicPrim,
+  SchematicPin,
+  Schematic,
+  SchematicOpts,
+} from './schematic/index.js';
+export { buildSchematic, renderSchematicSVG, genericSymbol, symbolBBox, netKind } from './schematic/index.js';
