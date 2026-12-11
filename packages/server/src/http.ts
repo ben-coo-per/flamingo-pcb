@@ -238,7 +238,7 @@ async function loadModelObj(uuid: string): Promise<Buffer> {
  * 3D model (refdes → groups), for the detail STEP export. Parts that can't
  * resolve are simply omitted (they fall back to courtyard blocks).
  */
-async function collectDetailModels(board: Board): Promise<Map<string, MeshGroup[]>> {
+export async function collectDetailModels(board: Board): Promise<Map<string, MeshGroup[]>> {
   const byLcsc = new Map<string, Model3d | null>();
   const parsedByUuid = new Map<string, MeshGroup[]>();
   const out = new Map<string, MeshGroup[]>();

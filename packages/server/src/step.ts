@@ -19,9 +19,15 @@
  * arcs are real CIRCLE edges on CYLINDRICAL_SURFACEs, caps are single
  * planar faces with hole bounds — not triangle soups. Component OBJ meshes
  * are the one exception: they are triangle meshes at the source and stay
- * triangle-faced (but still topologically stitched solids). AP214 per-solid
- * presentation colors; imports into FreeCAD / Fusion / SolidWorks / Rhino
- * as one part with named solid bodies.
+ * triangle-faced. AP214 per-solid presentation colors; imports into FreeCAD
+ * / Fusion / SolidWorks / Rhino as one part with named solid bodies.
+ *
+ * Every MANIFOLD_SOLID_BREP is a valid manifold solid, checked as it is
+ * written (`closedShellProblem`; a failure throws): 2D regions are made
+ * simple before extrusion and silkscreen is clipped to the board
+ * (step-region.ts); each mesh is split into connected pieces, closed ones
+ * written as solids and open ones as OPEN_SHELL surface models
+ * (step-mesh.ts).
  */
 
 import type { Board, ComponentInst, Pad, Point } from "@flamingo/engine";
@@ -45,6 +51,23 @@ import { strokeText } from "@flamingo/fab";
 import type { MeshGroup } from "./objmesh.js";
 import type { ExportInclude, ExportSide } from "./export-opts.js";
 import { INCLUDE_ALL } from "./export-opts.js";
+import type { Arc, Loop, Seg } from "./step-loops.js";
+import {
+  arcMid,
+  arcStrokeLoop,
+  arcSweep,
+  capsuleLoop,
+  circleLoop,
+  cleanLoop,
+  dist2,
+  fmt,
+  lineLoop,
+  loopArea,
+  reverseLoop,
+} from "./step-loops.js";
+import type { Clip, Region } from "./step-region.js";
+import { flattenLoop, makeClip, normalizeRegion } from "./step-region.js";
+import { partitionMesh } from "./step-mesh.js";
 
 /**
  * Which elements to emit. Omitted fields default to everything, both sides —
@@ -120,21 +143,6 @@ export function componentBox(
   };
 }
 
-// ---------------------------------------------------------------------------
-// 2D loops with true arcs
-// ---------------------------------------------------------------------------
-
-interface Arc {
-  center: Point;
-  cw: boolean;
-}
-/** One loop vertex; `arc` makes the edge to the NEXT vertex a circular arc. */
-interface Seg {
-  a: Point;
-  arc?: Arc;
-}
-/** Closed loop; the last vertex's edge returns to the first. */
-type Loop = Seg[];
 
 interface P3 {
   x: number;
@@ -168,6 +176,11 @@ interface Solid {
   name: string;
   faces: Face[];
   color?: RGB;
+  /**
+   * An open surface (a mesh piece that does not enclose a volume): written as
+   * an OPEN_SHELL in a SHELL_BASED_SURFACE_MODEL, never as a solid.
+   */
+  sheet?: boolean;
 }
 
 const CU_T = 0.035; // 1oz copper
@@ -184,86 +197,6 @@ const BOX_COLORS: Record<string, RGB> = {
   ant: [0.69, 0.188, 0.188],
 };
 
-const TWO_PI = 2 * Math.PI;
-
-function sub(a: Point, b: Point): Point {
-  return { x: a.x - b.x, y: a.y - b.y };
-}
-function dist2(a: Point, b: Point): number {
-  return Math.hypot(a.x - b.x, a.y - b.y);
-}
-
-/** Sweep angle (0, 2π] from a to b about center in the arc's direction; a≈b is a full circle. */
-function arcSweep(a: Point, b: Point, arc: Arc): number {
-  const a0 = Math.atan2(a.y - arc.center.y, a.x - arc.center.x);
-  const a1 = Math.atan2(b.y - arc.center.y, b.x - arc.center.x);
-  const sweep = (((arc.cw ? a0 - a1 : a1 - a0) % TWO_PI) + TWO_PI) % TWO_PI;
-  return sweep < 1e-9 ? TWO_PI : sweep;
-}
-
-function arcMid(a: Point, b: Point, arc: Arc): Point {
-  const r = dist2(a, arc.center);
-  const ang =
-    Math.atan2(a.y - arc.center.y, a.x - arc.center.x) +
-    (arc.cw ? -1 : 1) * (arcSweep(a, b, arc) / 2);
-  return {
-    x: arc.center.x + r * Math.cos(ang),
-    y: arc.center.y + r * Math.sin(ang),
-  };
-}
-
-function lineLoop(pts: Point[]): Loop {
-  return pts.map((a) => ({ a }));
-}
-
-/** Circle as two CCW semicircles (a full-circle edge would share its two vertices). */
-function circleLoop(c: Point, r: number): Loop {
-  const ccw = { center: c, cw: false };
-  return [
-    { a: { x: c.x + r, y: c.y }, arc: ccw },
-    { a: { x: c.x - r, y: c.y }, arc: ccw },
-  ];
-}
-
-/** Stadium: two straight sides + two semicircular caps (CCW). */
-function capsuleLoop(s: Point, e: Point, r: number): Loop {
-  const len = dist2(s, e);
-  if (len < 1e-9) return circleLoop(s, r);
-  const d = { x: (e.x - s.x) / len, y: (e.y - s.y) / len };
-  const n = { x: -d.y * r, y: d.x * r };
-  return [
-    { a: sub(s, n) },
-    { a: sub(e, n), arc: { center: e, cw: false } },
-    { a: { x: e.x + n.x, y: e.y + n.y } },
-    { a: { x: s.x + n.x, y: s.y + n.y }, arc: { center: s, cw: false } },
-  ];
-}
-
-/** Stroked circular arc: outer arc, end cap, inner arc, start cap. */
-function arcStrokeLoop(
-  start: Point,
-  end: Point,
-  center: Point,
-  cw: boolean,
-  hw: number,
-): Loop {
-  const r = dist2(start, center);
-  if (r - hw <= 0.02) return circleLoop(center, r + hw); // stroke (nearly) wider than the arc radius: the disk is the stroke
-  // Normalize to a CCW arc S→E about center.
-  const [S, E] = cw ? [end, start] : [start, end];
-  const u = (p: Point, k: number): Point => ({
-    x: center.x + (p.x - center.x) * k,
-    y: center.y + (p.y - center.y) * k,
-  });
-  const ko = (r + hw) / r;
-  const ki = (r - hw) / r;
-  return [
-    { a: u(S, ko), arc: { center, cw: false } }, // outer arc S→E
-    { a: u(E, ko), arc: { center: E, cw: false } }, // end cap
-    { a: u(E, ki), arc: { center, cw: true } }, // inner arc E→S
-    { a: u(S, ki), arc: { center: S, cw: false } }, // start cap
-  ];
-}
 
 /** Board outline PathSegs → loop (arcs kept; >180° arcs split so no edge is a near-full circle). */
 function outlineLoop(outline: Board["outline"]): Loop {
@@ -338,45 +271,6 @@ function padLoop(c: ComponentInst, pad: Pad): Loop {
   );
 }
 
-/** Signed area (CCW positive), arcs' circular segments included. */
-function loopArea(loop: Loop): number {
-  let s = 0;
-  for (let i = 0; i < loop.length; i++) {
-    const p = loop[i];
-    const q = loop[(i + 1) % loop.length];
-    s += p.a.x * q.a.y - q.a.x * p.a.y;
-    if (p.arc) {
-      const r = dist2(p.a, p.arc.center);
-      const th = arcSweep(p.a, q.a, p.arc);
-      s += (p.arc.cw ? -1 : 1) * r * r * (th - Math.sin(th));
-    }
-  }
-  return s / 2;
-}
-
-function reverseLoop(loop: Loop): Loop {
-  const n = loop.length;
-  return loop.map((_, i) => {
-    const s = loop[(n - i) % n]; // vertex
-    const prev = loop[(n - i - 1) % n]; // edge that led into it, now leaving it
-    return prev.arc
-      ? { a: s.a, arc: { center: prev.arc.center, cw: !prev.arc.cw } }
-      : { a: s.a };
-  });
-}
-
-/** Drop consecutive duplicate vertices (incl. a repeated closing point) and degenerate loops. */
-function cleanLoop(loop: Loop): Loop {
-  const out: Loop = [];
-  for (const s of loop) {
-    if (out.length && dist2(out[out.length - 1].a, s.a) < 1e-6) continue;
-    out.push(s);
-  }
-  while (out.length > 1 && dist2(out[0].a, out[out.length - 1].a) < 1e-6)
-    out.pop();
-  const minVerts = out.some((s) => s.arc) ? 2 : 3;
-  return out.length >= minVerts ? out : [];
-}
 
 // ---------------------------------------------------------------------------
 // Solids
@@ -511,6 +405,39 @@ function drillLoops(board: Board, inc: ExportInclude): Loop[] {
   return loops;
 }
 
+/**
+ * Zone fill rings → islands. The fill lists each outer (CCW) followed by its
+ * holes (CW); see zonefill.ts. A lone zone polygon is an outer whatever its
+ * winding.
+ */
+function fillIslands(rings: Point[][]): { outer: Point[]; holes: Point[][] }[] {
+  const out: { outer: Point[]; holes: Point[][] }[] = [];
+  for (const ring of rings) {
+    if (ring.length < 3) continue;
+    if (out.length === 0 || polySignedArea(ring) > 0) out.push({ outer: ring, holes: [] });
+    else out[out.length - 1].holes.push(ring);
+  }
+  return out;
+}
+
+function polySignedArea(pts: Point[]): number {
+  let s = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    const q = pts[(i + 1) % pts.length];
+    s += p.x * q.y - q.x * p.y;
+  }
+  return s / 2;
+}
+
+/** True when `p` lies in the region's material (inside the outer, outside every hole). */
+function inMaterial(p: Point, r: Region): boolean {
+  return (
+    pointInPolygon(p, flattenLoop(r.outer)) &&
+    !r.holes.some((h) => pointInPolygon(p, flattenLoop(h)))
+  );
+}
+
 /** True when the board has a closed outline the exports can use. */
 function hasOutline(board: Board): boolean {
   try {
@@ -520,22 +447,52 @@ function hasOutline(board: Board): boolean {
   }
 }
 
-function boardPrism(board: Board, inc: ExportInclude): Solid | null {
+/**
+ * Extrude a 2D region (any orientation, holes may overlap or touch) as one
+ * or more valid prisms: `normalizeRegion` splits pinched regions and clips
+ * to `clip`.
+ */
+function regionPrisms(
+  name: string,
+  outer: Loop,
+  holes: Loop[],
+  z0: number,
+  z1: number,
+  color: RGB,
+  clip?: Clip,
+): Solid[] {
+  return prismsOf(name, normalizeRegion(outer, holes, clip), z0, z1, color);
+}
+
+function prismsOf(
+  name: string,
+  regions: Region[],
+  z0: number,
+  z1: number,
+  color: RGB,
+): Solid[] {
+  const out: Solid[] = [];
+  for (const r of regions) {
+    const faces = prismFaces(r.outer, r.holes, z0, z1);
+    if (faces.length) out.push({ name, faces, color });
+  }
+  return out;
+}
+
+function boardPrisms(board: Board, inc: ExportInclude): Solid[] {
   try {
     outlineToPolygon(board.outline); // validates closure/gaps
   } catch {
-    return null; // no/malformed outline: nothing meaningful to export
+    return []; // no/malformed outline: nothing meaningful to export
   }
-  return {
-    name: board.name,
-    faces: prismFaces(
-      outlineLoop(board.outline),
-      drillLoops(board, inc),
-      0,
-      BOARD_T,
-    ),
-    color: COL_MASK,
-  };
+  return regionPrisms(
+    board.name,
+    outlineLoop(board.outline),
+    drillLoops(board, inc),
+    0,
+    BOARD_T,
+    COL_MASK,
+  );
 }
 
 function componentBlock(c: ComponentInst): Solid | null {
@@ -567,10 +524,7 @@ function boardSolids(board: Board, opts: StepOptions): Solid[] {
   const { inc, side } = resolveOptions(opts);
   const solids: Solid[] = [];
   if (!hasOutline(board)) return solids;
-  if (inc.board) {
-    const prism = boardPrism(board, inc);
-    if (prism) solids.push(prism);
-  }
+  if (inc.board) solids.push(...boardPrisms(board, inc));
   for (const c of inc.comps ? board.components : []) {
     if (!onSide(c, side)) continue;
     const block = componentBlock(c);
@@ -633,10 +587,7 @@ function detailSolids(
   const { inc, side } = resolveOptions(opts);
   const solids: Solid[] = [];
   if (!hasOutline(board)) return solids;
-  if (inc.board) {
-    const prism = boardPrism(board, inc);
-    if (prism) solids.push(prism);
-  }
+  if (inc.board) solids.push(...boardPrisms(board, inc));
 
   const pushPrism = (
     name: string,
@@ -645,9 +596,9 @@ function detailSolids(
     z0: number,
     z1: number,
     color: RGB,
+    clip?: Clip,
   ): void => {
-    const faces = prismFaces(outer, holes, z0, z1);
-    if (faces.length) solids.push({ name, faces, color });
+    solids.push(...regionPrisms(name, outer, holes, z0, z1, color, clip));
   };
   const strokeLoop = (seg: Board["tracks"][number]["seg"], hw: number): Loop =>
     seg.type === "line"
@@ -681,24 +632,21 @@ function detailSolids(
   for (const z of inc.board ? fillAllZones(board).zones : []) {
     if (z.layer !== "F.Cu" && z.layer !== "B.Cu") continue;
     const top = z.layer === "F.Cu";
-    const islands = z.fill && z.fill.length > 0 ? z.fill : [z.polygon];
-    for (const poly of islands) {
-      if (poly.length < 3) continue;
-      const holes = holeCuts
-        .filter(
-          (h) =>
-            pointInPolygon(h.at, poly) &&
-            h.ring.every((p) => pointInPolygon(p, poly)),
-        )
-        .map((h) => h.loop);
-      pushPrism(
-        z.layer,
-        lineLoop(poly),
-        holes,
-        top ? BOARD_T : -CU_T,
-        top ? BOARD_T + CU_T : 0,
-        COL_COPPER,
-      );
+    const z0 = top ? BOARD_T : -CU_T;
+    const z1 = top ? BOARD_T + CU_T : 0;
+    for (const island of fillIslands(z.fill && z.fill.length > 0 ? z.fill : [z.polygon])) {
+      for (const r of normalizeRegion(lineLoop(island.outer), island.holes.map(lineLoop))) {
+        for (const h of holeCuts) {
+          // A mounting hole that the pour covers is drilled through it.
+          if (!h.ring.every((p) => inMaterial(p, r))) continue;
+          const trial = normalizeRegion(r.outer, [...r.holes, h.loop]);
+          if (trial.length === 1) {
+            r.outer = trial[0].outer;
+            r.holes = trial[0].holes;
+          }
+        }
+        solids.push(...prismsOf(z.layer, [r], z0, z1, COL_COPPER));
+      }
     }
   }
 
@@ -770,7 +718,8 @@ function detailSolids(
     );
   }
 
-  // ---- silkscreen: stroked line work + stroke-font text ----
+  // ---- silkscreen: stroked line work + stroke-font text, clipped to the board ----
+  const boardClip = makeClip(outlineToPolygon(board.outline));
   const silkZ = (top: boolean): [number, number] =>
     top ? [BOARD_T, BOARD_T + CU_T + SILK_T] : [-CU_T - SILK_T, 0];
   const silk = (
@@ -780,7 +729,7 @@ function detailSolids(
     top: boolean,
   ): void => {
     const [z0, z1] = silkZ(top);
-    pushPrism(name, loop, holes, z0, z1, COL_SILK);
+    pushPrism(name, loop, holes, z0, z1, COL_SILK, boardClip);
   };
   const silkStroke = (a: Point, b: Point, width: number, top: boolean): void =>
     silk(
@@ -866,10 +815,19 @@ function detailSolids(
     if (!onSide(c, side)) continue;
     const groups = models.get(c.refdes);
     if (groups && groups.length > 0) {
+      // Each material group splits into connected pieces: closed ones are
+      // solids, open ones surface models. All keep the part's name and colour.
       for (const g of groups) {
-        const faces = meshFaces(g.tris);
-        if (faces.length)
-          solids.push({ name: c.refdes, faces, color: g.color ?? COL_BODY });
+        for (const piece of partitionMesh(g.tris)) {
+          const faces = meshFaces(piece.tris);
+          if (faces.length)
+            solids.push({
+              name: c.refdes,
+              faces,
+              color: g.color ?? COL_BODY,
+              sheet: !piece.closed,
+            });
+        }
       }
     } else {
       const block = componentBlock(c);
@@ -884,13 +842,6 @@ function detailSolids(
 // STEP writer
 // ---------------------------------------------------------------------------
 
-function fmt(n: number): string {
-  let s = n.toFixed(4); // 0.1µm — keeps arc end vertices inside the 1µm uncertainty
-  if (s.includes(".")) s = s.replace(/0+$/, "");
-  if (s === "-0." || s === "-0") s = "0.";
-  if (!s.includes(".")) s += ".";
-  return s;
-}
 
 /** Serialize solids as an AP214 advanced-brep STEP file with per-solid colors. */
 function writeStep(name: string, solids: Solid[]): string {
@@ -937,6 +888,7 @@ function writeStep(name: string, solids: Solid[]): string {
   );
 
   const brepIds: number[] = [];
+  const surfaceIds: number[] = [];
   const styledIds: number[] = [];
   // One shared presentation style per distinct color.
   const styleCache = new Map<string, number>();
@@ -1027,19 +979,27 @@ function writeStep(name: string, solids: Solid[]): string {
     };
 
     const faceIds: number[] = [];
+    /** Oriented edges of each written face, for the shell check. */
+    const faceEdges: { id: number; fwd: boolean }[][] = [];
     for (const face of solid.faces) {
       const bounds: string[] = [];
+      const used: { id: number; fwd: boolean }[] = [];
       for (let li = 0; li < face.loops.length; li++) {
         const loop = face.loops[li];
         const oriented: number[] = [];
         for (let i = 0; i < loop.length; i++) {
           const e = edge(loop[i], loop[(i + 1) % loop.length]);
-          if (e)
+          if (e) {
             oriented.push(
               id(`ORIENTED_EDGE('',*,*,#${e.id},${e.fwd ? ".T." : ".F."})`),
             );
+            used.push(e);
+          }
         }
-        if (oriented.length < 2) continue;
+        if (oriented.length < 2) {
+          used.length -= oriented.length;
+          continue;
+        }
         const el = id(
           `EDGE_LOOP('',(${oriented.map((o) => `#${o}`).join(",")}))`,
         );
@@ -1074,18 +1034,29 @@ function writeStep(name: string, solids: Solid[]): string {
           `ADVANCED_FACE('',(${bounds.join(",")}),#${surf},${sameSense ? ".T." : ".F."})`,
         ),
       );
+      faceEdges.push(used);
     }
     if (faceIds.length === 0) continue;
-    const shell = id(
-      `CLOSED_SHELL('',(${faceIds.map((f) => `#${f}`).join(",")}))`,
-    );
-    const brep = id(
-      `MANIFOLD_SOLID_BREP('${solid.name.replace(/'/g, "")}',#${shell})`,
-    );
-    brepIds.push(brep);
+    const label = solid.name.replace(/'/g, "");
+    const faceList = faceIds.map((f) => `#${f}`).join(",");
+    let item: number;
+    if (solid.sheet) {
+      const shell = id(`OPEN_SHELL('',(${faceList}))`);
+      item = id(`SHELL_BASED_SURFACE_MODEL('${label}',(#${shell}))`);
+      surfaceIds.push(item);
+    } else {
+      const problem = closedShellProblem(faceEdges);
+      if (problem)
+        throw new Error(
+          `STEP export: solid '${label}' is not a valid closed shell: ${problem}`,
+        );
+      const shell = id(`CLOSED_SHELL('',(${faceList}))`);
+      item = id(`MANIFOLD_SOLID_BREP('${label}',#${shell})`);
+      brepIds.push(item);
+    }
     if (solid.color) {
       styledIds.push(
-        id(`STYLED_ITEM('',(#${styleFor(solid.color)}),#${brep})`),
+        id(`STYLED_ITEM('',(#${styleFor(solid.color)}),#${item})`),
       );
     }
   }
@@ -1094,6 +1065,14 @@ function writeStep(name: string, solids: Solid[]): string {
     `ADVANCED_BREP_SHAPE_REPRESENTATION('${name}',(#${worldAxis}${brepIds.map((b) => `,#${b}`).join("")}),#${geomCtx})`,
   );
   id(`SHAPE_DEFINITION_REPRESENTATION(#${prodShape},#${shapeRep})`);
+  if (surfaceIds.length > 0) {
+    // Open surfaces are not allowed in an advanced B-rep representation: they
+    // get their own surface representation, tied to the part's.
+    const surfRep = id(
+      `MANIFOLD_SURFACE_SHAPE_REPRESENTATION('${name}',(#${worldAxis}${surfaceIds.map((b) => `,#${b}`).join("")}),#${geomCtx})`,
+    );
+    id(`SHAPE_REPRESENTATION_RELATIONSHIP('','',#${shapeRep},#${surfRep})`);
+  }
   if (styledIds.length > 0) {
     id(
       `MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',(${styledIds.map((s) => `#${s}`).join(",")}),#${geomCtx})`,
@@ -1113,6 +1092,45 @@ function writeStep(name: string, solids: Solid[]): string {
     "END-ISO-10303-21;",
     "",
   ].join("\n");
+}
+
+/**
+ * Why a solid's faces do not form a valid closed shell, or null when they do:
+ * every edge must be used exactly twice, once in each sense, and the faces
+ * must be one edge-connected set.
+ */
+export function closedShellProblem(
+  faces: { id: number; fwd: boolean }[][],
+): string | null {
+  const uses = new Map<number, { fwd: number; rev: number; faces: number[] }>();
+  faces.forEach((edges, f) => {
+    for (const e of edges) {
+      let u = uses.get(e.id);
+      if (!u) uses.set(e.id, (u = { fwd: 0, rev: 0, faces: [] }));
+      if (e.fwd) u.fwd++;
+      else u.rev++;
+      u.faces.push(f);
+    }
+  });
+  let bad = 0;
+  let example = "";
+  for (const [eid, u] of uses) {
+    if (u.fwd === 1 && u.rev === 1) continue;
+    bad++;
+    if (!example)
+      example = `edge #${eid} used ${u.fwd + u.rev} times (${u.fwd} forward, ${u.rev} reversed)`;
+  }
+  if (bad) return `${bad} of ${uses.size} edges not shared by exactly two faces in opposite senses, e.g. ${example}`;
+  // Connectivity over shared edges.
+  const parent = faces.map((_, i) => i);
+  const find = (i: number): number => {
+    while (parent[i] !== i) i = parent[i] = parent[parent[i]];
+    return i;
+  };
+  for (const u of uses.values()) parent[find(u.faces[0])] = find(u.faces[1]);
+  const roots = new Set(faces.map((_, i) => find(i)));
+  if (roots.size > 1) return `faces form ${roots.size} disconnected pieces`;
+  return null;
 }
 
 /** Blocks flavour: drilled board prism + courtyard-box component bodies. */
@@ -1138,5 +1156,8 @@ export function exportStepDetail(
 
 /** True when a written STEP file holds at least one solid. */
 export function stepHasSolids(step: string): boolean {
-  return step.includes("MANIFOLD_SOLID_BREP(");
+  return (
+    step.includes("MANIFOLD_SOLID_BREP(") ||
+    step.includes("SHELL_BASED_SURFACE_MODEL(")
+  );
 }

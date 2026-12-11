@@ -111,12 +111,13 @@ describe("exportStepDetail", () => {
         [
           {
             color: [0.1, 0.2, 0.3],
+            // A closed tetrahedron (a solid) plus one loose triangle (a surface).
             tris: [
-              [
-                { x: 1, y: 1, z: 1.6 },
-                { x: 2, y: 1, z: 1.6 },
-                { x: 1, y: 2, z: 2.6 },
-              ],
+              [{ x: 1, y: 1, z: 1.6 }, { x: 1, y: 2, z: 1.6 }, { x: 2, y: 1, z: 1.6 }],
+              [{ x: 1, y: 1, z: 1.6 }, { x: 2, y: 1, z: 1.6 }, { x: 1, y: 1, z: 2.6 }],
+              [{ x: 2, y: 1, z: 1.6 }, { x: 1, y: 2, z: 1.6 }, { x: 1, y: 1, z: 2.6 }],
+              [{ x: 1, y: 2, z: 1.6 }, { x: 1, y: 1, z: 1.6 }, { x: 1, y: 1, z: 2.6 }],
+              [{ x: 5, y: 5, z: 1.7 }, { x: 6, y: 5, z: 1.7 }, { x: 5, y: 6, z: 1.7 }],
             ],
           },
         ],
@@ -127,7 +128,8 @@ describe("exportStepDetail", () => {
     expect(step).toContain("MANIFOLD_SOLID_BREP('steptest'");
     expect(step).toContain("MANIFOLD_SOLID_BREP('F.Cu'"); // track copper
     expect(step).toContain("MANIFOLD_SOLID_BREP('F.Silk'"); // stroked silk (line + text)
-    expect(step).toContain("MANIFOLD_SOLID_BREP('U9'"); // the mesh solid
+    expect(step).toContain("MANIFOLD_SOLID_BREP('U9'"); // the closed mesh piece
+    expect(step).toContain("SHELL_BASED_SURFACE_MODEL('U9'"); // the open one
     expect(step).toContain("COLOUR_RGB");
     expect(step).toContain("STYLED_ITEM");
     expect(step).toContain(
