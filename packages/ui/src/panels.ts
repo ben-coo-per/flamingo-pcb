@@ -350,6 +350,7 @@ export function initPanels(els: PanelEls, toolManager: ToolManager, actions: Pan
       }
       s.add(Math.round(t.width * 1000) / 1000);
     }
+    const lockedNets = new Set([...board.tracks, ...board.vias].filter((it) => it.locked).map((it) => it.net));
     const fmt = (w: number): string => String(Math.round(w * 1000) / 1000);
     const nets = [...board.nets].sort((a, b) => a.name.localeCompare(b.name));
     for (const net of nets) {
@@ -366,6 +367,10 @@ export function initPanels(els: PanelEls, toolManager: ToolManager, actions: Pan
       } else {
         const w = widthByClass.get(net.class);
         widthSpan.textContent = w != null ? `${fmt(w)}mm` : '—';
+      }
+      if (lockedNets.has(net.name)) {
+        widthSpan.textContent += ' · locked';
+        row.title = 'Has locked copper (drawn by hand or set_locked): autoroute keeps it and routes only what is missing';
       }
       row.append(nameSpan, widthSpan);
       row.addEventListener('click', () => {
@@ -1658,7 +1663,7 @@ export function initPanels(els: PanelEls, toolManager: ToolManager, actions: Pan
         return;
       }
       reset();
-      actions.sendOp({ op: 'unroute' });
+      actions.sendOp({ op: 'unroute', includeLocked: true });
     });
   }
 

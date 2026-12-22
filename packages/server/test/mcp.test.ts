@@ -107,6 +107,8 @@ const TOOL_NAMES = [
   'unroute',
   'widen_tracks',
   'autoroute',
+  'complete_nets',
+  'set_locked',
   'export_fab',
   'export_step',
   'export_print',
@@ -147,11 +149,11 @@ describe('MCP endpoint', () => {
     await rm(projectDir, { recursive: true, force: true });
   });
 
-  it('tools/list returns all 38 core tools', async () => {
+  it('tools/list returns all 40 core tools', async () => {
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
     expect(names).toEqual([...TOOL_NAMES].sort());
-    expect(tools).toHaveLength(38 + SIM_TOOL_NAMES.length);
+    expect(tools).toHaveLength(40 + SIM_TOOL_NAMES.length);
   });
 
   it('export_print writes a 1:1 PDF into <projectDir>/print', async () => {

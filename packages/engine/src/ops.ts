@@ -17,6 +17,9 @@ import type {
 } from './types.js';
 import { copperLayersOf, isCopper } from './layers.js';
 import { widenTracks } from './widen.js';
+import { idSource } from './ids.js';
+import { pointInRegion, trackInRegion } from './region.js';
+import type { Region } from './region.js';
 
 /**
  * Discriminated union of all board-mutating operations.
@@ -60,7 +63,17 @@ export type Op =
   | { op: 'addTracks'; tracks: Omit<Track, 'id'>[]; vias: Omit<Via, 'id'>[] }
   | { op: 'reshapeTracks'; remove: string[]; add: Omit<Track, 'id'>[] }
   | { op: 'transaction'; ops: Op[] }
-  | { op: 'unroute'; net?: string }
+  /**
+   * Remove routed copper (one net, or the whole board). Locked tracks and vias
+   * stay unless `includeLocked` is true. With `region`, only tracks that
+   * pass through the rectangle and vias centred in it go.
+   */
+  | { op: 'unroute'; net?: string; includeLocked?: boolean; region?: Region }
+  /**
+   * Lock or unlock tracks and vias: the listed item ids, every item of the
+   * listed nets, or (neither given) every track and via on the board.
+   */
+  | { op: 'setLocked'; locked: boolean; ids?: string[]; nets?: string[] }
   | { op: 'widenTracks'; nets?: string[] }
   | { op: 'setBoardMeta'; name?: string; copperLayers?: 2 | 4 | 6 }
   | { op: 'addCheckWaiver'; waiver: CheckWaiver }
@@ -128,6 +141,7 @@ export function applyOp(b: Board, op: Op): OpResult | OpError {
   const board = structuredClone(b);
   op = structuredClone(op);
   const createdIds: string[] = [];
+  const newId = idSource(board);
 
   switch (op.op) {
     case 'placeComponent': {
@@ -244,7 +258,7 @@ export function applyOp(b: Board, op: Op): OpResult | OpError {
     }
 
     case 'addKeepout': {
-      const id = globalThis.crypto.randomUUID();
+      const id = newId('keepout', op.keepout);
       const keepout: Keepout = { id, ...op.keepout };
       board.keepouts.push(keepout);
       createdIds.push(id);
@@ -252,7 +266,7 @@ export function applyOp(b: Board, op: Op): OpResult | OpError {
     }
 
     case 'addZone': {
-      const id = globalThis.crypto.randomUUID();
+      const id = newId('zone', op.zone);
       const zone: Zone = { id, ...op.zone };
       board.zones.push(zone);
       createdIds.push(id);
@@ -260,7 +274,7 @@ export function applyOp(b: Board, op: Op): OpResult | OpError {
     }
 
     case 'addHole': {
-      const id = globalThis.crypto.randomUUID();
+      const id = newId('hole', op.hole);
       const hole: MountingHole = { id, ...op.hole };
       board.holes.push(hole);
       createdIds.push(id);
@@ -268,7 +282,7 @@ export function applyOp(b: Board, op: Op): OpResult | OpError {
     }
 
     case 'addSilkText': {
-      const id = globalThis.crypto.randomUUID();
+      const id = newId('text', op.text);
       const text: SilkText = { id, ...op.text };
       board.silk.push(text);
       createdIds.push(id);
@@ -276,7 +290,7 @@ export function applyOp(b: Board, op: Op): OpResult | OpError {
     }
 
     case 'addSilkLine': {
-      const id = globalThis.crypto.randomUUID();
+      const id = newId('line', op.line);
       const line: SilkLine = { id, ...op.line };
       board.silkLines.push(line);
       createdIds.push(id);
@@ -284,7 +298,7 @@ export function applyOp(b: Board, op: Op): OpResult | OpError {
     }
 
     case 'addDimension': {
-      const id = globalThis.crypto.randomUUID();
+      const id = newId('dimension', op.dimension);
       const dimension: Dimension = { id, ...op.dimension };
       board.dimensions.push(dimension);
       createdIds.push(id);
@@ -389,8 +403,11 @@ export function applyOp(b: Board, op: Op): OpResult | OpError {
           `Layer "${op.track.layer}" is not valid for a ${board.copperLayers}-layer board`,
         );
       }
-      const id = globalThis.crypto.randomUUID();
+      const id = newId('track', op.track);
+      // A track added on its own is drawn on purpose: locked unless the caller says otherwise.
       const track: Track = { id, ...op.track };
+      if (op.track.locked === false) delete track.locked;
+      else track.locked = true;
       board.tracks.push(track);
       createdIds.push(id);
       return ok(board, createdIds);
@@ -400,8 +417,10 @@ export function applyOp(b: Board, op: Op): OpResult | OpError {
       if (!board.nets.some((n) => n.name === op.via.net)) {
         return err(`Unknown net "${op.via.net}"`);
       }
-      const id = globalThis.crypto.randomUUID();
+      const id = newId('via', op.via);
       const via: Via = { id, ...op.via };
+      if (op.via.locked === false) delete via.locked;
+      else via.locked = true;
       board.vias.push(via);
       createdIds.push(id);
       return ok(board, createdIds);
@@ -424,15 +443,20 @@ export function applyOp(b: Board, op: Op): OpResult | OpError {
           return err(`Unknown net "${v.net}"`);
         }
       }
+      // Bulk adds are router output unless an item says it is locked.
       const trackIds = op.tracks.map((t) => {
-        const id = globalThis.crypto.randomUUID();
-        board.tracks.push({ id, ...t });
-        return id;
+        const id = newId('track', t);
+        const track: Track = { id, ...t };
+        if (track.locked !== true) delete track.locked;
+        board.tracks.push(track);
+        return track.id;
       });
       const viaIds = op.vias.map((v) => {
-        const id = globalThis.crypto.randomUUID();
-        board.vias.push({ id, ...v });
-        return id;
+        const id = newId('via', v);
+        const via: Via = { id, ...v };
+        if (via.locked !== true) delete via.locked;
+        board.vias.push(via);
+        return via.id;
       });
       createdIds.push(...trackIds, ...viaIds);
       return ok(board, createdIds);
@@ -451,7 +475,7 @@ export function applyOp(b: Board, op: Op): OpResult | OpError {
       const removeSet = new Set(op.remove);
       board.tracks = board.tracks.filter((t) => !removeSet.has(t.id));
       for (const t of op.add) {
-        const id = globalThis.crypto.randomUUID();
+        const id = newId('track', t);
         board.tracks.push({ id, ...t });
         createdIds.push(id);
       }
@@ -474,13 +498,31 @@ export function applyOp(b: Board, op: Op): OpResult | OpError {
     }
 
     case 'unroute': {
-      if (op.net !== undefined) {
-        const net = op.net;
-        board.tracks = board.tracks.filter((t) => t.net !== net);
-        board.vias = board.vias.filter((v) => v.net !== net);
-      } else {
-        board.tracks = [];
-        board.vias = [];
+      const net = op.net;
+      const keep = (it: { net: string; locked?: boolean }): boolean =>
+        (net !== undefined && it.net !== net) || (it.locked === true && op.includeLocked !== true);
+      const region = op.region;
+      board.tracks = board.tracks.filter((t) => keep(t) || (region !== undefined && !trackInRegion(t, region)));
+      board.vias = board.vias.filter((v) => keep(v) || (region !== undefined && !pointInRegion(v.at, region)));
+      return ok(board, createdIds);
+    }
+
+    case 'setLocked': {
+      const ids = op.ids ? new Set(op.ids) : null;
+      const nets = op.nets ? new Set(op.nets) : null;
+      for (const n of nets ?? []) {
+        if (!board.nets.some((x) => x.name === n)) return err(`Unknown net "${n}"`);
+      }
+      const known = new Set([...board.tracks.map((t) => t.id), ...board.vias.map((v) => v.id)]);
+      for (const id of ids ?? []) {
+        if (!known.has(id)) return err(`No track or via with id "${id}"`);
+      }
+      const hit = (it: { id: string; net: string }): boolean =>
+        (!ids && !nets) || (ids?.has(it.id) ?? false) || (nets?.has(it.net) ?? false);
+      for (const it of [...board.tracks, ...board.vias]) {
+        if (!hit(it)) continue;
+        if (op.locked) it.locked = true;
+        else delete it.locked;
       }
       return ok(board, createdIds);
     }

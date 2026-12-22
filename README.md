@@ -16,7 +16,7 @@ running DRC, and exporting a
 
 ## Features
 
-- **Prompt-first workflow over MCP** — 41 tools cover the whole flow: parts →
+- **Prompt-first workflow over MCP** — 43 tools cover the whole flow: parts →
   placement → nets → routing → DRC → fab export. No schematic step.
 - **Real parts** — LCSC keyword search plus EasyEDA footprint fetch/parse with
   real pad numbers and geometry, cached locally under `~/.flamingo/parts/`.
@@ -31,7 +31,10 @@ running DRC, and exporting a
 - **Autorouting** — Freerouting integration with per-net routing, automatic
   thin-escape retry for fat nets that can't exit fine-pitch pads, a widen pass
   that necks down only at obstructions, and automatic GND stitching vias for
-  orphaned pour islands.
+  orphaned pour islands. Copper you draw is **locked**: the autorouter keeps it
+  and routes only what its net still lacks. A native path router
+  (`complete_nets`, Rust) joins loose pads to their net in seconds, the same
+  way every time.
 - **Copper features** — zone pours with filled-copper connectivity, keepouts,
   mounting holes/slots, and per-net-class track width / clearance / via rules.
 - **DRC against JLCPCB capabilities** — rulesets picked by layer count:
@@ -104,7 +107,8 @@ prompt → parts → place → connect → route → drc → export
 4. **features** — `add_zone` (copper pours), `add_mounting_hole`, `add_silk_text`,
    `add_keepout`.
 5. **route** — `autoroute` runs Freerouting for bulk routing; `add_track` /
-   `add_via` place surgical fixes by hand; `get_ratsnest` / `unroute` help
+   `add_via` place copper by hand (locked: the autorouter keeps it);
+   `complete_nets` joins what is still loose; `get_ratsnest` / `unroute` help
    iterate.
 6. **drc** — `run_drc` reports violations against the JLCPCB ruleset for the
    board's layer count, and checks live JLCPCB assembly stock for every placed
@@ -128,7 +132,7 @@ doing.
 
 ## MCP tools
 
-41 tools are served at `http://localhost:4242/mcp`:
+43 tools are served at `http://localhost:4242/mcp`:
 
 | Group | Tools |
 | --- | --- |
@@ -137,7 +141,7 @@ doing.
 | **Placement** | `place_component`, `place_builtin`, `set_do_not_place`, `move_component`, `remove_component` |
 | **Connectivity** | `connect_pins`, `disconnect_pins`, `create_net_class`, `assign_net_class` |
 | **Board features** | `set_board_outline`, `add_zone`, `add_keepout`, `add_mounting_hole`, `add_silk_text`, `add_silk_line`, `remove_item` |
-| **Routing / analysis** | `add_track`, `add_via`, `get_ratsnest`, `autoroute`, `unroute`, `widen_tracks`, `run_drc` |
+| **Routing / analysis** | `add_track`, `add_via`, `set_locked`, `get_ratsnest`, `autoroute`, `complete_nets`, `unroute`, `widen_tracks`, `run_drc` |
 | **Checks** | `run_erc` |
 | **History** | `undo`, `redo` |
 | **Output** | `export_fab`, `export_step`, `export_print`, `screenshot` |
@@ -233,7 +237,7 @@ boards + quantities → quote_order → panel_apply_scenario → panel_check →
 
 ### Panel MCP tools
 
-26 tools, served at the same `/mcp` endpoint as the 41 board tools:
+26 tools, served at the same `/mcp` endpoint as the 43 board tools:
 
 | Group | Tool | What it does |
 | --- | --- | --- |
@@ -378,6 +382,7 @@ packages/
   parts/    LCSC search + EasyEDA footprint fetch/parse/cache
   fab/      Gerber X2 + Excellon writers, BOM/CPL writers, DSN export / SES import
   panel/    panel format + ops, constraint checks, arrange, merge to one board, cost model, scenarios
+  router/   Rust CLI (flamingo-router): the native path router behind complete_nets
   server/   Node: document host, op-log + undo/redo, HTTP + WebSocket, MCP endpoint, CLI, autoroute runner
   ui/       browser PCB view (Canvas 2D) with mouse editing tools
 ```

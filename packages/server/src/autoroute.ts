@@ -2,17 +2,32 @@
  * Shared autoroute pipeline.
  *
  * Both the MCP `autoroute` tool and the UI's "Lock & Route" button (POST
- * /api/route) drive Freerouting through this one function so the two entry
- * points can never drift: unroute the target nets, export a Specctra DSN, run
- * the injected route runner, import the returned SES, and apply the routed
- * tracks/vias to the document.
+ * /api/route) drive this one function, so the two entry points cannot drift.
+ *
+ * What it will and will not touch:
+ *  - Only the nets named in the call (all nets when none are named). Every
+ *    other net's copper is an obstacle and nothing more, in every stage.
+ *  - Never locked copper (Track.locked / Via.locked: anything drawn through
+ *    add_track / add_via, or locked later). A net that carries locked copper
+ *    is not sent to Freerouting at all: only its missing connections are
+ *    routed, at the net class width, by the native path router.
+ *  - Never a net its pour already joins: "is this net routed?" counts filled
+ *    pours everywhere, the same answer DRC's unconnected check gives.
+ *
+ * Stages: rip up the unlocked copper of the target nets -> join locked nets
+ * (path router) -> Freerouting for the rest -> escape-width retry of what
+ * Freerouting left split -> path router for whatever is still split -> widen
+ * -> pour stitching. The pipeline works on its own copy of the board and
+ * commits once at the end: a failure anywhere (a Freerouting timeout, say)
+ * leaves the document exactly as it was, and a success is one undo step.
  */
 
-import type { Board, OpError } from '@flamingo/engine';
-import { isFullyRouted, planZoneStitching, RULESETS } from '@flamingo/engine';
+import type { Board, Op, OpError, Region } from '@flamingo/engine';
+import { applyOp, connectedGroups, planZoneStitching, pointInRegion, padAnchor, RULESETS, withPourFills } from '@flamingo/engine';
 import { exportDSN, importSES } from '@flamingo/fab';
 import type { Doc } from './document.js';
 import type { RouteProgress, RouteRunner } from './route.js';
+import type { PathRouter, PathRouterNetResult } from './pathrouter.js';
 
 /**
  * Which freerouting invocation a progress event came from. `runAutoroute` calls
@@ -37,24 +52,48 @@ export interface AutorouteOptions {
   nets?: string[];
   /** Max autorouter passes (Freerouting default is used when omitted). */
   passes?: number;
+  /** Stop Freerouting after this long, ms (default FLAMINGO_ROUTE_TIMEOUT_MS, else 300000). A timeout is an error; nothing is applied. */
+  timeoutMs?: number;
+  /** Freerouting worker threads (default: the runner's, which is the deterministic setting). */
+  threads?: number;
+  /**
+   * Reroute part of the board with the rest locked for this call. `nets`:
+   * rip up and reroute just those nets. `region`: rip up only the (unlocked)
+   * copper inside the rectangle and rejoin the nets it belonged to; their
+   * copper outside the rectangle stays exactly where it is. Both: only those
+   * nets' copper inside the rectangle.
+   */
+  rerouteOnly?: { nets?: string[]; region?: Region };
+  /** Finish nets Freerouting left split with the path router (default true). */
+  finish?: boolean;
+  /** Stitch orphaned pour islands at the end (default true). */
+  stitch?: boolean;
+  /** Path-router time limit per stage, ms (default 60000). */
+  joinTimeLimitMs?: number;
   /** Live progress from freerouting, tagged with which run (route / retry) produced it. */
   onProgress?: (stage: RouteStage, ev: RouteProgress) => void;
+  /** A line for each pipeline stage as it starts. */
+  onStage?: (message: string) => void;
 }
 
+type RunOpts = NonNullable<Parameters<RouteRunner['run']>[1]> & { timeoutMs?: number; threads?: number };
+
 /** Build the per-run RouteRunner options, forwarding progress tagged with `stage`. */
-function runOpts(opts: AutorouteOptions, stage: RouteStage): { passes?: number; onProgress?: (ev: RouteProgress) => void } | undefined {
-  const out: { passes?: number; onProgress?: (ev: RouteProgress) => void } = {};
+function runOpts(opts: AutorouteOptions, stage: RouteStage): RunOpts | undefined {
+  const out: RunOpts = {};
   if (opts.passes !== undefined) out.passes = opts.passes;
+  if (opts.timeoutMs !== undefined) out.timeoutMs = opts.timeoutMs;
+  if (opts.threads !== undefined) out.threads = opts.threads;
   if (opts.onProgress) out.onProgress = (ev) => opts.onProgress!(stage, ev);
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
 export interface AutorouteResult {
-  /** Number of nets handed to the router this run. */
+  /** Number of nets this run was asked to route. */
   routedCount: number;
   tracksAdded: number;
   viasAdded: number;
-  /** Nets still split across >1 island after routing (empty => fully routed). */
+  /** Target nets still split across >1 island after routing, pours counted (empty => fully routed). */
   remaining: { net: string; unconnected: number }[];
   /** Nets re-routed at escape width after failing at full class width. */
   retriedThin: string[];
@@ -64,121 +103,272 @@ export interface AutorouteResult {
   stitchedVias: number;
   /** Orphan islands (≥2mm²) no safe stitching spot could reconnect. */
   unstitchedIslands: { layer: string; net: string; area: number; at: { x: number; y: number } }[];
+  /** Nets with locked copper: left in place, only their missing connections routed. */
+  lockedNets: string[];
+  /** Nets the path router finished (locked nets joined, or Freerouting leftovers). */
+  joinedNets: string[];
+  /** Nets skipped because their pour already joins every pad. */
+  pourJoined: string[];
+  /** What the path router could not finish, with its reasons and nearest approach. */
+  joinFailures: PathRouterNetResult[];
+  /** Anything the caller should know (path router not built, ...). */
+  notes: string[];
 }
 
 /**
- * Run the full autoroute pipeline against `doc` using `route`. Mutates the
- * document (unroute + addTracks). Throws an Error with a human-readable message
- * on any failure (bad unroute op, router error, SES parse error, apply error).
+ * Of `names`, the nets still split on `board`, pours counted. Filling the
+ * pours takes seconds on a large board, so it is done only when some net is
+ * split without them.
+ */
+export function splitNets(board: Board, names: Iterable<string>): { net: string; unconnected: number }[] {
+  const want = new Set(names);
+  const nets = board.nets.filter((n) => want.has(n.name) && n.pins.length >= 2);
+  const count = (b: Board): { net: string; unconnected: number }[] =>
+    nets.map((n) => ({ net: n.name, unconnected: connectedGroups(b, n).length - 1 })).filter((r) => r.unconnected > 0);
+  const bare = count(board);
+  if (bare.length === 0) return bare;
+  const filled = withPourFills(board);
+  if (filled === board) return bare;
+  const still = new Set(bare.map((r) => r.net));
+  return count(filled).filter((r) => still.has(r.net));
+}
+
+/**
+ * Run the full autoroute pipeline against `doc` using `route` (Freerouting)
+ * and `join` (the native path router; without one, locked nets and leftovers
+ * are reported, not routed). Throws an Error with a human-readable message on
+ * any failure, in which case the document is unchanged.
  */
 export async function runAutoroute(
   doc: Doc,
   route: RouteRunner,
   opts: AutorouteOptions = {},
+  join?: PathRouter,
 ): Promise<AutorouteResult> {
-  const netList = opts.nets && opts.nets.length > 0 ? opts.nets : undefined;
-
-  // 1. Unroute the nets we are about to (re)route so freerouting starts fresh.
-  if (netList) {
-    for (const n of netList) {
-      const r = doc.apply({ op: 'unroute', net: n });
-      if (!r.ok) throw new Error((r as OpError).error);
-    }
-  } else {
-    const r = doc.apply({ op: 'unroute' });
+  const start = doc.board;
+  let board: Board = start;
+  const ops: Op[] = [];
+  const apply = (op: Op): string[] => {
+    const r = applyOp(board, op);
     if (!r.ok) throw new Error((r as OpError).error);
-  }
+    board = r.board;
+    ops.push(op);
+    return r.createdIds;
+  };
+  const stage = (m: string): void => opts.onStage?.(m);
+  const notes: string[] = [];
 
-  // 2. Export DSN, 3. run freerouting, 4. import SES.
-  const board: Board = doc.board;
-  const dsn = exportDSN(board, netList ? { nets: netList } : {});
-  const ses = await route.run(dsn, runOpts(opts, 'route'));
-  const { tracks, vias } = importSES(ses, board);
+  const region = opts.rerouteOnly?.region;
+  const named = opts.rerouteOnly?.nets?.length ? opts.rerouteOnly.nets : opts.nets?.length ? opts.nets : undefined;
+  const unknown = (named ?? []).filter((n) => !board.nets.some((x) => x.name === n));
+  if (unknown.length > 0) throw new Error(`Unknown net(s): ${unknown.join(', ')}`);
+  const routable = (n: string): boolean => (board.nets.find((x) => x.name === n)?.pins.length ?? 0) >= 2;
 
-  // 5. Apply the routed geometry.
-  const applyRes = doc.apply({ op: 'addTracks', tracks, vias });
-  if (!applyRes.ok) throw new Error((applyRes as OpError).error);
-
-  let tracksAdded = tracks.length;
-  let viasAdded = vias.length;
-  let remaining = isFullyRouted(doc.board);
-
-  // 6. Escape-width retry: nets whose class width physically can't pass their
-  // fine-pitch pad escapes (0.5mm power tracks vs 0.5mm-pitch FPC pads) fail
-  // at full width no matter how many passes Freerouting gets. Re-route just
-  // the still-split nets with their classes temporarily thinned to an escape
-  // width in the exported DSN; the widen pass below fattens the runs back to
-  // class width wherever they clear, leaving thin copper only at the pads.
-  let retriedThin: string[] = [];
-  if (remaining.length > 0) {
-    const rules = RULESETS[doc.board.rules];
-    const thinNets = remaining.map((r) => r.net);
-    const shadow: Board = structuredClone(doc.board);
-    const classesToThin = new Set(
-      shadow.nets.filter((n) => thinNets.includes(n.name)).map((n) => n.class),
-    );
-    let changed = false;
-    for (const nc of shadow.netClasses) {
-      if (!classesToThin.has(nc.name)) continue;
-      const escapeWidth = Math.max(rules.minTrackWidth, Math.min(0.25, nc.trackWidth));
-      const escapeVia = Math.max(rules.minViaDiameter, Math.min(0.6, nc.viaDiameter));
-      if (escapeWidth < nc.trackWidth - 1e-6 || escapeVia < nc.viaDiameter - 1e-6) changed = true;
-      nc.trackWidth = escapeWidth;
-      nc.viaDiameter = escapeVia;
-      nc.viaDrill = Math.max(rules.minDrill, Math.min(nc.viaDrill, escapeVia / 2));
+  // 1. Targets, and rip-up. Locked copper never goes.
+  let targets: string[];
+  /** Copper that must stay put in this call: locked items, plus (region mode) everything left on the target nets. */
+  let fixedNets: Set<string>;
+  if (region) {
+    const inNamed = (n: string): boolean => !named || named.includes(n);
+    const hit = new Set<string>();
+    const before = board;
+    for (const n of new Set([...board.tracks, ...board.vias].map((it) => it.net))) {
+      if (!inNamed(n)) continue;
+      apply({ op: 'unroute', net: n, region });
     }
-    if (changed) {
-      for (const n of thinNets) {
-        const r = doc.apply({ op: 'unroute', net: n });
-        if (!r.ok) throw new Error((r as OpError).error);
+    const kept = new Set([...board.tracks, ...board.vias].map((it) => it.id));
+    for (const it of [...before.tracks, ...before.vias]) if (!kept.has(it.id)) hit.add(it.net);
+    // Nets with a pad in the rectangle that are split are part of "this region" too.
+    for (const n of board.nets) {
+      if (!inNamed(n.name) || n.pins.length < 2 || hit.has(n.name)) continue;
+      if (n.pins.some((p) => pointInRegion(padAnchor(board, p), region)) && splitNets(board, [n.name]).length > 0) hit.add(n.name);
+    }
+    targets = board.nets.map((n) => n.name).filter((n) => hit.has(n) && routable(n));
+    fixedNets = new Set(targets.filter((n) => board.tracks.some((t) => t.net === n) || board.vias.some((v) => v.net === n)));
+  } else {
+    targets = (named ?? board.nets.map((n) => n.name)).filter(routable);
+    for (const n of targets) {
+      if (board.tracks.some((t) => t.net === n) || board.vias.some((v) => v.net === n)) apply({ op: 'unroute', net: n });
+    }
+    fixedNets = new Set(targets.filter((n) => board.tracks.some((t) => t.net === n) || board.vias.some((v) => v.net === n)));
+  }
+  const targetSet = new Set(targets);
+
+  let tracksAdded = 0;
+  let viasAdded = 0;
+  const joinedNets = new Set<string>();
+  let joinFailures: PathRouterNetResult[] = [];
+
+  /** Path-router pass over `nets`; returns the nets it left incomplete. */
+  const joinNets = async (nets: string[], what: string, width?: (n: string) => number | undefined): Promise<void> => {
+    if (nets.length === 0) return;
+    const why = join ? join.unavailable() : 'no path router is configured';
+    if (!join || why) {
+      notes.push(`${what}: ${nets.join(', ')} left as they are (${why})`);
+      return;
+    }
+    stage(`${what}: ${nets.length} net(s)`);
+    // One call per distinct width override (usually one call).
+    const groups = new Map<number | undefined, string[]>();
+    for (const n of nets) {
+      const w = width?.(n);
+      (groups.get(w) ?? groups.set(w, []).get(w)!).push(n);
+    }
+    for (const [w, group] of groups) {
+      const res = await join.run(withPourFills(board), {
+        nets: group,
+        ...(w !== undefined ? { width: w } : {}),
+        ...(opts.joinTimeLimitMs !== undefined ? { timeLimitMs: opts.joinTimeLimitMs } : {}),
+        ...(opts.threads !== undefined ? { threads: opts.threads } : {}),
+      });
+      if (res.tracks.length > 0 || res.vias.length > 0) {
+        apply({ op: 'addTracks', tracks: res.tracks, vias: res.vias });
+        tracksAdded += res.tracks.length;
+        viasAdded += res.vias.length;
       }
-      // The shadow's copper must mirror the just-unrouted doc.
-      shadow.tracks = shadow.tracks.filter((t) => !thinNets.includes(t.net));
-      shadow.vias = shadow.vias.filter((v) => !thinNets.includes(v.net));
-      const dsn2 = exportDSN(shadow, { nets: thinNets });
-      const ses2 = await route.run(dsn2, runOpts(opts, 'retry'));
-      const imported = importSES(ses2, doc.board);
-      const applyRes2 = doc.apply({ op: 'addTracks', tracks: imported.tracks, vias: imported.vias });
-      if (!applyRes2.ok) throw new Error((applyRes2 as OpError).error);
-      tracksAdded += imported.tracks.length;
-      viasAdded += imported.vias.length;
-      retriedThin = thinNets;
-      remaining = isFullyRouted(doc.board);
+      for (const n of res.nets) {
+        if ((n.joins ?? 0) > 0 || n.status === 'complete') joinedNets.add(n.net);
+        joinFailures = joinFailures.filter((f) => f.net !== n.net);
+        if (n.status === 'incomplete') joinFailures.push(n);
+      }
+    }
+  };
+
+  // 2. Locked nets: only the missing connections, at class width.
+  const lockedNets = targets.filter((n) => fixedNets.has(n));
+  await joinNets(splitNets(board, lockedNets).map((r) => r.net), 'Joining nets with locked copper');
+
+  // 3. Freerouting for the free nets that are actually split (a net its pour
+  // already joins needs no tracks). Everything else on the board, locked nets
+  // included, goes into the DSN as protected wiring.
+  const freeNets = targets.filter((n) => !fixedNets.has(n));
+  const freeSplit = new Set(splitNets(board, freeNets).map((r) => r.net));
+  const pourJoined = freeNets.filter((n) => !freeSplit.has(n));
+  const toRoute = freeNets.filter((n) => freeSplit.has(n));
+  let retriedThin: string[] = [];
+  if (toRoute.length > 0) {
+    stage(`Freerouting: ${toRoute.length} net(s)`);
+    const wholeBoard =
+      board.tracks.length === 0 && board.vias.length === 0 && toRoute.length === board.nets.filter((n) => n.pins.length >= 2).length;
+    const dsn = exportDSN(board, wholeBoard ? {} : { nets: toRoute });
+    const ses = await route.run(dsn, runOpts(opts, 'route'));
+    const { tracks, vias } = importSES(ses, board);
+    apply({ op: 'addTracks', tracks, vias });
+    tracksAdded += tracks.length;
+    viasAdded += vias.length;
+
+    // 4. Escape-width retry: nets whose class width physically can't pass their
+    // fine-pitch pad escapes (0.5mm power tracks vs 0.5mm-pitch FPC pads) fail
+    // at full width no matter how many passes Freerouting gets. Re-route just
+    // the nets of THIS call that Freerouting left split, with their classes
+    // temporarily thinned to an escape width in the exported DSN; the widen
+    // pass below fattens the runs back to class width wherever they clear.
+    const thinNets = splitNets(board, toRoute).map((r) => r.net);
+    if (thinNets.length > 0) {
+      const rules = RULESETS[board.rules];
+      const shadow: Board = structuredClone(board);
+      const classesToThin = new Set(shadow.nets.filter((n) => thinNets.includes(n.name)).map((n) => n.class));
+      let changed = false;
+      for (const nc of shadow.netClasses) {
+        if (!classesToThin.has(nc.name)) continue;
+        const escapeWidth = Math.max(rules.minTrackWidth, Math.min(0.25, nc.trackWidth));
+        const escapeVia = Math.max(rules.minViaDiameter, Math.min(0.6, nc.viaDiameter));
+        if (escapeWidth < nc.trackWidth - 1e-6 || escapeVia < nc.viaDiameter - 1e-6) changed = true;
+        nc.trackWidth = escapeWidth;
+        nc.viaDiameter = escapeVia;
+        nc.viaDrill = Math.max(rules.minDrill, Math.min(nc.viaDrill, escapeVia / 2));
+      }
+      if (changed) {
+        stage(`Freerouting retry at escape width: ${thinNets.length} net(s)`);
+        const gone = board.tracks.filter((t) => thinNets.includes(t.net)).length;
+        const goneVias = board.vias.filter((v) => thinNets.includes(v.net)).length;
+        for (const n of thinNets) apply({ op: 'unroute', net: n });
+        // The shadow's copper must mirror the just-unrouted board.
+        shadow.tracks = shadow.tracks.filter((t) => !thinNets.includes(t.net));
+        shadow.vias = shadow.vias.filter((v) => !thinNets.includes(v.net));
+        const dsn2 = exportDSN(shadow, { nets: thinNets });
+        const ses2 = await route.run(dsn2, runOpts(opts, 'retry'));
+        const imported = importSES(ses2, board);
+        apply({ op: 'addTracks', tracks: imported.tracks, vias: imported.vias });
+        tracksAdded += imported.tracks.length - gone;
+        viasAdded += imported.vias.length - goneVias;
+        retriedThin = thinNets;
+      }
     }
   }
 
-  // 7. Widen pass: fatten every under-class-width track back toward class
-  // width where it clears, splitting so only pad-adjacent spans stay thin.
-  const beforeWiden = doc.board.tracks.length;
-  const widenRes = doc.apply({ op: 'widenTracks', ...(netList ? { nets: netList } : {}) });
-  if (!widenRes.ok) throw new Error((widenRes as OpError).error);
-  // Each widened track is replaced by N pieces (net track-count delta N-1), so
-  // pieces-added minus count-delta = number of original tracks fattened.
-  const widened = widenRes.createdIds.length - (doc.board.tracks.length - beforeWiden);
+  // 5. Whatever is still split: the path router joins the gaps, first at class
+  // width, then at escape width.
+  if (opts.finish !== false) {
+    const left = splitNets(board, targets).map((r) => r.net);
+    await joinNets(left, 'Joining what the autorouter left split');
+    const still = splitNets(board, left).map((r) => r.net);
+    if (still.length > 0 && join && !join.unavailable()) {
+      const rules = RULESETS[board.rules];
+      const classWidth = (n: string): number => {
+        const cls = board.nets.find((x) => x.name === n)?.class;
+        return board.netClasses.find((c) => c.name === cls)?.trackWidth ?? 0.25;
+      };
+      const thin = still.filter((n) => classWidth(n) > 0.25 + 1e-6);
+      await joinNets(thin, 'Joining at escape width', () => Math.max(rules.minTrackWidth, 0.25));
+    }
+  }
 
-  // 8. Zone stitching: routing carves the pours into islands, and any island
+  // 6. Widen pass: fatten every under-class-width track of the target nets
+  // back toward class width where it clears (locked tracks are left alone).
+  let widened = 0;
+  if (targets.length > 0) {
+    const beforeWiden = board.tracks.length;
+    const created = apply({ op: 'widenTracks', nets: targets });
+    // Each widened track is replaced by N pieces (net track-count delta N-1), so
+    // pieces-added minus count-delta = number of original tracks fattened.
+    widened = created.length - (board.tracks.length - beforeWiden);
+  }
+
+  // 7. Zone stitching: routing carves the pours into islands, and any island
   // with no same-net pad/via/track contact is dead copper. Reconnect each
   // orphan through the opposite layer's connected pour with a stitching via.
-  const stitchPlan = planZoneStitching(doc.board);
-  if (stitchPlan.vias.length > 0) {
-    const stitchRes = doc.apply({ op: 'addTracks', tracks: [], vias: stitchPlan.vias });
-    if (!stitchRes.ok) throw new Error((stitchRes as OpError).error);
-    viasAdded += stitchPlan.vias.length;
+  let stitchedVias = 0;
+  let unstitchedIslands: AutorouteResult['unstitchedIslands'] = [];
+  if (opts.stitch !== false && board.zones.length > 0) {
+    stage('Stitching pour islands');
+    const stitchPlan = planZoneStitching(board);
+    if (stitchPlan.vias.length > 0) {
+      apply({ op: 'addTracks', tracks: [], vias: stitchPlan.vias });
+      viasAdded += stitchPlan.vias.length;
+    }
+    stitchedVias = stitchPlan.vias.length;
+    unstitchedIslands = stitchPlan.unfixed;
   }
 
-  const routedCount = netList
-    ? netList.length
-    : doc.board.nets.filter((n) => n.pins.length >= 2).length;
+  const remaining = splitNets(board, targetSet);
+  const remainingSet = new Set(remaining.map((r) => r.net));
+  joinFailures = joinFailures.filter((f) => remainingSet.has(f.net));
+
+  // Commit: one undo step. If someone edited the document while the routers
+  // ran, replay the pipeline's ops on top of their edits instead.
+  if (ops.length > 0) {
+    if (doc.board === start) doc.commit(board);
+    else {
+      const r = doc.apply({ op: 'transaction', ops });
+      if (!r.ok) throw new Error(`the board changed while routing and the result no longer applies: ${(r as OpError).error}`);
+    }
+  }
 
   return {
-    routedCount,
+    routedCount: targets.length,
     tracksAdded,
     viasAdded,
     remaining,
     retriedThin,
     widened,
-    stitchedVias: stitchPlan.vias.length,
-    unstitchedIslands: stitchPlan.unfixed,
+    stitchedVias,
+    unstitchedIslands,
+    lockedNets,
+    joinedNets: [...joinedNets],
+    pourJoined,
+    joinFailures,
+    notes,
   };
 }
 
@@ -204,13 +394,20 @@ export async function runAutorouteBroadcast(
   route: RouteRunner,
   opts: AutorouteOptions,
   broadcast: (status: RouteStatus) => void,
+  join?: PathRouter,
 ): Promise<AutorouteResult> {
   broadcast({ state: 'running', message: 'Starting autoroute…' });
   try {
-    const result = await runAutoroute(doc, route, {
-      ...opts,
-      onProgress: (stage, ev) => broadcast(progressToStatus(stage, ev)),
-    });
+    const result = await runAutoroute(
+      doc,
+      route,
+      {
+        ...opts,
+        onProgress: (stage, ev) => broadcast(progressToStatus(stage, ev)),
+        onStage: (message) => broadcast({ state: 'running', message }),
+      },
+      join,
+    );
     broadcast({ state: 'done', unrouted: result.remaining.length, message: formatAutorouteSummary(result) });
     return result;
   } catch (err) {
@@ -226,8 +423,17 @@ export function formatAutorouteSummary(result: AutorouteResult): string {
       ? 'All nets fully routed.'
       : `Unrouted remaining: ${result.remaining.map((u) => `${u.net} (${u.unconnected})`).join(', ')}`;
   const extras: string[] = [];
+  if (result.lockedNets.length > 0) {
+    extras.push(`kept the locked copper of ${result.lockedNets.length} net(s) and routed only their missing connections`);
+  }
+  if (result.pourJoined.length > 0) {
+    extras.push(`${result.pourJoined.join(', ')} already joined through pours`);
+  }
   if (result.retriedThin.length > 0) {
     extras.push(`retried ${result.retriedThin.join(', ')} at escape width`);
+  }
+  if (result.joinedNets.length > 0) {
+    extras.push(`path router joined ${result.joinedNets.join(', ')}`);
   }
   if (result.widened > 0) {
     extras.push(`widened ${result.widened} track(s) back toward class width`);
@@ -238,6 +444,13 @@ export function formatAutorouteSummary(result: AutorouteResult): string {
   if (result.unstitchedIslands.length > 0) {
     extras.push(`${result.unstitchedIslands.length} pour island(s) unreachable by stitching (dead copper)`);
   }
+  for (const f of result.joinFailures) {
+    for (const x of f.failures ?? []) {
+      const near = x.nearest ? `, nearest approach ${x.nearest.distance.toFixed(2)} mm at (${x.nearest.x}, ${x.nearest.y}) ${x.nearest.layer}` : '';
+      extras.push(`${f.net}${x.pin ? ` ${x.pin}` : ''}: ${x.detail ?? x.reason}${near}`);
+    }
+  }
+  extras.push(...result.notes);
   const extraStr = extras.length > 0 ? ` (${extras.join('; ')})` : '';
   return `Routed ${result.routedCount} net(s): ${result.tracksAdded} tracks, ${result.viasAdded} vias added. ${remainingStr}${extraStr}`;
 }

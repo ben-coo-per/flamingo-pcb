@@ -86,8 +86,8 @@ export type { Op, OpResult, OpError } from './ops.js';
 export { applyOp } from './ops.js';
 
 // Re-export connectivity
-export type { RatLine, NetIsland } from './connectivity.js';
-export { padAnchor, connectedGroups, netIslands, ratsnest, isFullyRouted, tracksAtPoint, tracksAtPad } from './connectivity.js';
+export type { RatLine, NetIsland, ConnectivityOptions } from './connectivity.js';
+export { padAnchor, connectedGroups, netIslands, ratsnest, isFullyRouted, withPourFills, tracksAtPoint, tracksAtPad } from './connectivity.js';
 
 // Re-export track widening
 export type { WidenResult } from './widen.js';
@@ -115,6 +115,8 @@ export {
 export { fillZone, fillAllZones, bufferPolygon } from './zonefill.js';
 export type { StitchOptions, StitchPlan } from './stitch.js';
 export { planZoneStitching } from './stitch.js';
+export type { Region } from './region.js';
+export { pointInRegion, trackInRegion } from './region.js';
 
 // Re-export DRC
 export type { RuleSet } from './drc/rules.js';
